@@ -283,7 +283,9 @@ export function ArtifactShareSheet({ id, version }) {
     const steer = me?.role !== undefined && me.role !== "viewer" && me.sessions === undefined;
     const selectedVersion = version ?? artifact?.versions.at(-1)?.version;
     const assets = artifact?.versions.find((each) => each.version === selectedVersion)?.assets ?? 0;
-    const downloadHref = `/api/c/${view.conversation.id}/artifacts/${encodeURIComponent(id)}/download${selectedVersion !== undefined ? `?version=${selectedVersion}` : ""}`;
+    const downloadHref = appUrl(
+        `/api/c/${view.conversation.id}/artifacts/${encodeURIComponent(id)}/download${selectedVersion !== undefined ? `?version=${selectedVersion}` : ""}`,
+    );
     const format =
         assets > 0
             ? `ZIP (${assets} ${assets === 1 ? "asset" : "assets"})`

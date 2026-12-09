@@ -1,3 +1,4 @@
+import { appUrl } from "#pocket/base-path";
 // Antigravity's run viewer (owner only): a run drawn the way agy draws itself, a "virtual agy TUI". It asks the
 // `runs/:session/:id/steps` route for the steps changed since the revision it holds, once a second while the run works,
 // and draws the agent's text, thinking, tool calls with their arguments and results, the plan, tokens, and the agy-report.
@@ -780,7 +781,9 @@ export function createRunView(pocket) {
             const read = async () => {
                 try {
                     const response = await fetch(
-                        `/api/c/${encodeURIComponent(String(session))}/background/${encodeURIComponent(id)}/output?chars=${RAW_CHARS}`,
+                        appUrl(
+                            `/api/c/${encodeURIComponent(String(session))}/background/${encodeURIComponent(id)}/output?chars=${RAW_CHARS}`,
+                        ),
                         { headers: { "X-Pocket": "1" } },
                     );
                     const data = await response.json();

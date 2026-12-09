@@ -162,7 +162,8 @@ function Account() {
                 ? sheetRow("People", "users", "people")
                 : sheetRow("Sign in another device", "phone", "invite"),
             collab() && sheetRow("Notifications", "unread", "notifications"),
-            menuRow("Sign out", signOut, { icon: "logout" }),
+            store.state.server?.authenticationMode !== "external" &&
+                menuRow("Sign out", signOut, { icon: "logout" }),
         ]),
         menuGroup("Preferences", [
             sheetRow("Appearance", "palette", "appearance"),

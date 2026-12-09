@@ -1,3 +1,4 @@
+import { appUrl } from "./base-path.js";
 // What Pi did: its thinking and tool calls, a line each on a timeline, folded into groups that open. It hears which
 // answer a jump asked to see (`pocket:reveal`).
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
@@ -692,7 +693,9 @@ function ToolStep({
         ? view.artifacts.find((each) => each.id === artifact.id)?.type
         : undefined;
     const artifactSrc = artifact
-        ? `/a/${view.conversation.id}/${encodeURIComponent(artifact.id)}/${artifact.version}`
+        ? appUrl(
+              `/a/${view.conversation.id}/${encodeURIComponent(artifact.id)}/${artifact.version}`,
+          )
         : null;
     const child =
         call.name === "subagent"

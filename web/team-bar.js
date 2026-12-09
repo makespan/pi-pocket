@@ -1,3 +1,4 @@
+import { localStore as localStorage } from "./base-path.js";
 // The work bar, above the message box: what this session's linked sessions (its workers) and its subagents do now, in
 // one bar. Folded, one line: a dot for each that runs or needs a person, the counts with what waits for a person first,
 // what waits first (else the newest step, else what the newest at work does), and how long the oldest has gone.

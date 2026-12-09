@@ -1,3 +1,4 @@
+import { sessionStore as sessionStorage } from "./base-path.js";
 // The live line while Pi works: how long the run has taken, what it does now, and Pi's thinking above it.
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { fromServer } from "./seen.js";
