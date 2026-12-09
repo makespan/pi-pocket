@@ -2,11 +2,13 @@ import {
     type App,
     cleanUp,
     context,
+    fakeTab,
     lastText,
     newSession,
     openApp,
     owner,
     root,
+    say,
     scriptedModel,
     until,
 } from "./helpers.ts";
@@ -21,6 +23,7 @@ import type { ConversationId } from "@earendil-works/pi-durable";
 import { Browsers } from "../src/server/browser.ts";
 import { findBrowser } from "../src/server/browser/discovery.ts";
 import type { BrowserPage } from "../src/server/browser/page.ts";
+import { SessionsDoc } from "../src/server/docs.ts";
 import { createHandler } from "../src/server/http.ts";
 import type { ApprovalAnswer } from "../src/server/host.ts";
 
@@ -130,7 +133,7 @@ const gone = (selector: string, what: string) => until(async () => !(await exist
 
 const idsIn = (name: string) =>
     inPage<number[]>(
-        `return JSON.stringify([...document.querySelectorAll(${JSON.stringify(`${group(name)} .session-row`)})].map((row) => Number(row.dataset.id)))`,
+        `return JSON.stringify([...document.querySelectorAll(${JSON.stringify(`${group(name)} .session-row[data-id]`)})].map((row) => Number(row.dataset.id)))`,
     );
 
 test(
@@ -158,6 +161,9 @@ test("calls wait in Needs you, oldest first, and are answered in their rows", re
     const short = await newSession(app);
     const long = await newSession(app);
     const quiet = await newSession(app);
+
+    await say(app, short, "publish the beta");
+    await say(app, long, "run the long command");
     const shortAnswer = ask(short, "npm publish --tag beta", 1_000);
     const longAnswer = ask(long, `echo ${"a very long command ".repeat(10)}`, 2_000);
 
@@ -255,6 +261,8 @@ test(
 
 test("a row answers only the call it shows, not one that took its place", real, async () => {
     const id = await newSession(app);
+
+    await say(app, id, "publish the next version");
     const answer = ask(id, "npm publish --tag next", 3_000);
     const allow = `${rowIn("needs", id)} [data-part="session-allow"]`;
 
@@ -389,3 +397,423 @@ test(
         );
     },
 );
+
+test(
+    "Priority puts a family's sessions under their lead, five at most, then +N more, and hides a lead nobody sees",
+    real,
+    async () => {
+        const lead = await newSession(app);
+        const kids = [] as ConversationId[];
+        const deep = await newSession(app);
+        const lone = await newSession(app);
+
+        for (let at = 0; at < 7; at++) {
+            kids.push(await newSession(app));
+        }
+
+        await app.harness.commit(async (tx) => {
+            const sessions = (await tx.doc(SessionsDoc)).items;
+
+            sessions[String(lead)]!.title = "Lead L";
+            sessions[String(deep)]!.title = "Deep D";
+            sessions[String(lone)]!.title = "Lone E";
+            sessions[String(deep)]!.linkedFrom = { id: Number(kids[0]) };
+
+            for (const [at, kid] of kids.entries()) {
+                sessions[String(kid)]!.title = `Kid ${at + 1}`;
+                sessions[String(kid)]!.linkedFrom = { id: Number(lead) };
+            }
+        }, context);
+
+        // Oldest first: Kid 1, Deep D (a grandchild), Kid 2 to 7, then a session with no family.
+        const answers = [
+            ask(kids[0]!, "step 1", 1_000),
+            ask(deep, "step d", 1_100),
+            ...kids.slice(1).map((kid, at) => ask(kid, `step ${at + 2}`, 2_000 + at)),
+            ask(lone, "step e", 9_000),
+        ];
+
+        await click('.sidebar .session-tabs [data-tab="priority"]');
+        await present(rowIn("needs", lone), "the lone session in Needs you");
+        const layout = () =>
+            inPage<string[]>(`
+                return JSON.stringify([...document.querySelectorAll(${JSON.stringify(`${group("needs")} .session-row`)})].map((row) =>
+                    row.dataset.lead ? "lead:" + row.dataset.lead
+                    : row.dataset.id ? row.dataset.id + (getComputedStyle(row).getPropertyValue("--linked-depth").trim() === "1" ? ">" : "")
+                    : "more:" + row.textContent.trim()));
+            `);
+
+        assert.deepEqual(
+            await layout(),
+            [
+                `lead:${lead}`,
+                `${kids[0]}>`,
+                `${deep}>`,
+                `${kids[1]}>`,
+                `${kids[2]}>`,
+                `${kids[3]}>`,
+                "more:+3 more",
+                `${lone}`,
+            ],
+            "a muted lead, five of its sessions, +3 more, then the session with no family",
+        );
+        assert.equal(
+            await text(`${group("needs")} [data-lead="${lead}"] .session-title`),
+            "Lead L",
+        );
+        assert.equal(
+            await text(`${rowIn("needs", deep)} [data-part="session-crumb"]`),
+            "Lead L › Kid 1",
+            "a grandchild shows its path",
+        );
+        assert.equal(
+            await exists(`${rowIn("needs", kids[0]!)} [data-part="session-crumb"]`),
+            false,
+        );
+        assert.equal(
+            await inPage<string | null>(
+                `return JSON.stringify(document.querySelector(${JSON.stringify(`${group("needs")} [data-lead="${lead}"] .session-fold`)}).getAttribute("aria-label"))`,
+            ),
+            "Browse 8 linked sessions, 8 need attention",
+        );
+        // Each session keeps its Review, and the lead opens its session.
+        assert.equal(
+            await exists(`${rowIn("needs", kids[3]!)} [data-part="session-review"]`),
+            true,
+        );
+        assert.equal(await exists(`${rowIn("needs", lone)} [data-part="session-review"]`), true);
+
+        // +3 more opens the lead's index, filtered to what needs attention.
+        await click(`${group("needs")} .family-more`);
+        await present(".family-explorer .family-filters", "the family's index");
+        assert.equal(
+            await inPage<string>(
+                `return JSON.stringify(document.querySelector(".family-filters select").value)`,
+            ),
+            "attention",
+        );
+        assert.equal(await text(".family-heading"), "Lead L");
+        assert.equal(await text(".family-range"), "1–8 of 8");
+        await page.navigate(`${base}/`);
+        await present(".sidebar .session-tabs", "the list again");
+
+        // A lead in the group is its own head: no second row for it.
+        const head = ask(lead, "step lead", 500);
+
+        await click('.sidebar .session-tabs [data-tab="priority"]');
+        await present(rowIn("needs", lead), "the lead's own row in Needs you");
+        assert.equal(await exists(`${group("needs")} [data-lead]`), false, "no muted lead row");
+        assert.equal(
+            (await layout()).slice(0, 2).join(),
+            `${lead},${kids[0]}>`,
+            "the lead heads its family",
+        );
+
+        // Someone who sees only one session of the family sees no lead and no path.
+        const viewer = app.config.addUser("Reader", "viewer", [String(deep)]);
+        const guests = new Browsers({
+            dataDir: mkdtempSync(join(root, "priority-guest-")),
+            load: async () => undefined,
+            save: () => {},
+        });
+
+        try {
+            const guest = await guests.open(1);
+
+            await guest.navigate(`${base}/login?token=${encodeURIComponent(viewer.token)}`);
+            await guest.navigate(`${base}/`);
+            assert.ok(await guest.waitFor({ selector: '.sidebar [data-tab="priority"]' }));
+            await guest.click({ selector: '.sidebar [data-tab="priority"]' });
+            assert.ok(
+                await guest.waitFor({ selector: `.sidebar .session-row[data-id="${deep}"]` }),
+            );
+            assert.deepEqual(
+                JSON.parse(
+                    await guest.evaluate(`
+                        const row = document.querySelector('.sidebar .session-row[data-id="${deep}"]');
+
+                        return JSON.stringify({
+                            leads: document.querySelectorAll("[data-lead]").length,
+                            crumb: row.querySelector("[data-part='session-crumb']") !== null,
+                            depth: getComputedStyle(row).getPropertyValue("--linked-depth").trim(),
+                            leaked: /Lead L|Kid 1/.test(document.body.innerText),
+                        });
+                    `),
+                ),
+                { leads: 0, crumb: false, depth: "", leaked: false },
+            );
+        } finally {
+            await guests.closeAll({ final: true });
+        }
+
+        for (const each of [...app.approvals.all()]) {
+            app.approvals.answer(each.id, { allow: false, by: "test" });
+        }
+
+        await Promise.all([...answers, head]);
+    },
+);
+
+/** A session whose run has ended, so it is new to a browser that has not looked at it since. */
+async function finished(text: string): Promise<ConversationId> {
+    const id = await newSession(app);
+
+    await say(app, id, text);
+    await until(() => app.endedAt(id) !== undefined, "the run to end");
+
+    return id;
+}
+
+test("a look at a session on another device reads it here", real, async () => {
+    const id = await finished("finish once");
+
+    await click('.sidebar .session-tabs [data-tab="priority"]');
+    await present(rowIn("ready", id), "the finished session to read");
+    app.seen.add(owner(app), [{ id: Number(id), at: Date.now() }]);
+    await gone(rowIn("ready", id), "the session, seen elsewhere");
+});
+
+/** Whether this tab has heard of a look at a session from the server. */
+const heardHere = (id: ConversationId) =>
+    inPage<boolean>(`
+        const { store } = await import("/store.js");
+
+        return JSON.stringify(store.state.seenRemote[${Number(id)}] !== undefined);
+    `);
+
+test(
+    "a look here goes to the person's other tabs, and Undo of Mark all read stays on this device",
+    real,
+    async () => {
+        const id = await finished("finish twice");
+        const tab = fakeTab(undefined, owner(app));
+
+        await app.attach(tab.client);
+        tab.events.length = 0;
+        // A second tab of the same browser (a frame of the app, with its own code and connection) shares the marks: it
+        // must not put back what this tab undid. Its events come with this tab's, over the same loopback.
+        await page.evaluate(`
+            const frame = document.createElement("iframe");
+
+            frame.id = "seen-twin";
+            frame.src = "/";
+            frame.style.cssText = "position: fixed; inset: 0; opacity: 0; pointer-events: none";
+            document.body.append(frame);
+        `);
+
+        try {
+            await until(
+                () =>
+                    inPage<boolean>(`
+                        const twin = document.getElementById("seen-twin")?.contentDocument;
+
+                        return JSON.stringify(
+                            twin?.querySelector('.session-row[data-id="${Number(id)}"]') != null,
+                        );
+                    `),
+                "the second tab's session list",
+                20_000,
+            );
+            await click('.sidebar .session-tabs [data-tab="priority"]');
+            await present(rowIn("ready", id), "the finished session to read");
+            await click(`${group("ready")} [data-part="session-group-action"]`);
+            await gone(rowIn("ready", id), "the session, read");
+            await until(
+                () =>
+                    tab.events.some(
+                        (each) =>
+                            each.event === "seen" &&
+                            (each.data as Record<number, number>)[Number(id)]! >= app.endedAt(id)!,
+                    ),
+                "the look to reach the other device",
+            );
+            await until(() => heardHere(id), "the look to come back to this browser");
+            await new Promise((resolve) => setTimeout(resolve, 300));
+            await page.evaluate(`
+                const { store } = await import("/store.js");
+
+                store.state.notices.findLast((each) => /^Marked \\d+ read/.test(each.message)).action();
+            `);
+            await present(rowIn("ready", id), "the session, to read again");
+
+            // Another look comes from elsewhere: the one this browser sent before must not undo the Undo.
+            const later = await finished("finish later");
+
+            app.seen.add(owner(app), [{ id: Number(later), at: Date.now() }]);
+            await until(() => heardHere(later), "the later look to reach this tab");
+            await new Promise((resolve) => setTimeout(resolve, 300));
+            assert.ok(await exists(rowIn("ready", id)), "the session stays to read here");
+        } finally {
+            app.detach(tab.client);
+            await page.evaluate(`document.getElementById("seen-twin")?.remove()`);
+        }
+    },
+);
+
+/** Make this tab's looks fail as if it were offline (`on` false), or let them go again. */
+const offline = (on: boolean) =>
+    page.evaluate(
+        on
+            ? `
+                const real = window.fetch;
+
+                window.seenOnline = real;
+                window.fetch = (url, init) =>
+                    String(url).endsWith("/api/seen")
+                        ? Promise.reject(new TypeError("Failed to fetch"))
+                        : real(url, init);
+            `
+            : `window.fetch = window.seenOnline ?? window.fetch;`,
+    );
+
+test(
+    "a look the server tells of after an Undo stays out in every tab of the browser",
+    real,
+    async () => {
+        const id = await finished("finish late");
+
+        await page.evaluate(`
+        const frame = document.createElement("iframe");
+
+        frame.id = "seen-twin";
+        frame.src = "/";
+        frame.style.cssText = "position: fixed; inset: 0; opacity: 0; pointer-events: none";
+        document.body.append(frame);
+    `);
+        await offline(true);
+
+        try {
+            await until(
+                () =>
+                    inPage<boolean>(`
+                    const twin = document.getElementById("seen-twin")?.contentDocument;
+
+                    return JSON.stringify(
+                        twin?.querySelector('.session-row[data-id="${Number(id)}"]') != null,
+                    );
+                `),
+                "the second tab's session list",
+                20_000,
+            );
+            await click('.sidebar .session-tabs [data-tab="priority"]');
+            await present(rowIn("ready", id), "the finished session to read");
+            await click(`${group("ready")} [data-part="session-group-action"]`);
+            await gone(rowIn("ready", id), "the session, read");
+
+            const look = await inPage<number>(`
+            const { store } = await import("/store.js");
+            const look = Number(localStorage.getItem("pocket.peekSeen.${Number(id)}"));
+
+            store.state.notices.findLast((each) => /^Marked \\d+ read/.test(each.message)).action();
+
+            return JSON.stringify(look);
+        `);
+
+            await present(rowIn("ready", id), "the session, to read again");
+            // The look Undo took back reaches the server late (from a request that was on its way, say).
+            app.seen.add(owner(app), [{ id: Number(id), at: look }]);
+            await until(() => heardHere(id), "the late look to reach this tab");
+            await new Promise((resolve) => setTimeout(resolve, 300));
+            assert.ok(await exists(rowIn("ready", id)), "the session stays to read here");
+        } finally {
+            await offline(false);
+            await page.evaluate(`document.getElementById("seen-twin")?.remove()`);
+        }
+    },
+);
+
+test("a look made offline goes to the server when the page loads again", real, async () => {
+    const id = await finished("finish offline");
+    const tab = fakeTab(undefined, owner(app));
+    const reached = () =>
+        tab.events.some(
+            (each) =>
+                each.event === "seen" &&
+                (each.data as Record<number, number>)[Number(id)]! >= app.endedAt(id)!,
+        );
+
+    await app.attach(tab.client);
+    tab.events.length = 0;
+    await offline(true);
+
+    try {
+        await page.evaluate(`
+            const { markSeen } = await import("/seen.js");
+
+            markSeen(${Number(id)});
+        `);
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        assert.equal(reached(), false, "the look did not reach the server while offline");
+        await page.navigate(`${base}/`);
+        await until(reached, "the look to reach the server after the page loaded again");
+        await until(
+            () =>
+                inPage<boolean>(`
+                    const { personStorage } = await import("/person-storage.js");
+
+                    return JSON.stringify(personStorage.get("seen.unsent") === null);
+                `),
+            "the look to stop waiting",
+        );
+    } finally {
+        app.detach(tab.client);
+        await offline(false);
+        await present(".sidebar .session-tabs", "the session list again");
+    }
+});
+
+test("opening a finished session in one browser reads it in another", real, async () => {
+    // A second profile is a second device: its own storage, its own tab, the same person.
+    const devices = new Browsers({
+        dataDir: mkdtempSync(join(root, "priority-ui-device-")),
+        load: async () => undefined,
+        save: () => {},
+        args: [
+            "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4",
+        ],
+    });
+
+    try {
+        const device = await devices.open(1);
+        const deviceHas = async (selector: string) =>
+            JSON.parse(
+                await device.evaluate(
+                    `return JSON.stringify(document.querySelector(${JSON.stringify(selector)}) !== null)`,
+                ),
+            ) as boolean;
+
+        await device.navigate(`${base}/login?token=${encodeURIComponent(app.config.ownerToken)}`);
+        await device.navigate(`${base}/`);
+        await until(
+            () => deviceHas(".sidebar .session-tabs"),
+            "the other device's session list",
+            20_000,
+        );
+
+        // A run that ended before a browser first heard the server counts as seen there: finish this one after.
+        const id = await finished("finish thrice");
+
+        await click('.sidebar .session-tabs [data-tab="priority"]');
+        await device.evaluate(
+            `document.querySelector('.sidebar .session-tabs [data-tab="priority"]').click()`,
+        );
+        await present(rowIn("ready", id), "the session to read here");
+        await until(() => deviceHas(rowIn("ready", id)), "the session to read on the device");
+        await page.evaluate(`
+            const { navigate } = await import("/store.js");
+
+            navigate(${Number(id)});
+        `);
+        await until(
+            async () => !(await deviceHas(rowIn("ready", id))),
+            "the session, read on the device by a look here",
+        );
+    } finally {
+        await page.evaluate(`
+            const { navigate } = await import("/store.js");
+
+            navigate(null);
+        `);
+        await devices.closeAll({ final: true });
+    }
+});

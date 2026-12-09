@@ -165,7 +165,7 @@ test("external auth gates every dispatch branch, never falls back to native toke
         assert.equal((await fetch(base + path, post())).status, 403);
     }
 
-    const auth = new Auth(app.config, new ExternalAuth(provider, policy));
+    const auth = new Auth(app.config, undefined, new ExternalAuth(provider, policy));
 
     assert.equal(auth.tokenUser(token), undefined);
     assert.equal(auth.redeem("unused", "Guest"), undefined);

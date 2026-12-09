@@ -17,6 +17,7 @@ import {
     modelText,
     ordered,
     seeFailure,
+    showHidden,
     stateOf,
     unresolved,
 } from "./subagents.js";
@@ -244,11 +245,12 @@ function NeedsYou({ needs, titles, selected, onPick }) {
 const stop = (agent) => attempt(() => api(`c/${agent.conversationId}/abort`, {}));
 
 /**
- * Open a subagent's conversation, where an approval it waits for can be answered; a failure it shows is seen there.
- * Seen before the board closes, while its subagents are known.
+ * Open a subagent's conversation, where an approval it waits for can be answered; a failure it shows is seen there,
+ * and one hidden from its session's bar shows there again. Before the board closes, while its subagents are known.
  */
 function open(agent) {
     seeFailure(agent);
+    showHidden(agent);
     closeBoard();
     navigate(agent.conversationId);
 }
@@ -366,7 +368,7 @@ function StatusLine({ agent }) {
                       >
                           ${lineOf(agent)}
                       </span>`
-                : html`<span class="board-status-line">Hover a square to see what it is doing</span>`
+                : html`<span class="board-status-line"></span>`
         }
         <span class="board-keys">←→↑↓ move · Enter opens</span>
     </div>`;
@@ -777,9 +779,7 @@ export function SubagentsBoard() {
         boardAgents === null
             ? html`<div class="board-empty">Loading subagents…</div>`
             : agents.length === 0
-              ? html`<div class="board-empty">
-                    No subagents yet. Pi starts them when a task splits into parts that can run at once.
-                </div>`
+              ? html`<div class="board-empty">No subagents yet.</div>`
               : null;
 
     return html`<section

@@ -13,6 +13,7 @@ import type {
     LinkedSession as RealLinkedSession,
     LinkedSessionsApi as RealLinkedSessions,
     SessionsApi as RealSessions,
+    CompactionApi as RealCompaction,
     PocketHost,
     AppEvents as RealAppEvents,
     SettingField as RealSettingField,
@@ -31,6 +32,7 @@ import type {
     WebRequest as RealWebRequest,
 } from "../src/server/host.ts";
 import type { ToolOptions as RealToolOptions } from "../src/server/extensions/subagents.ts";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import type {
     ToolOptions,
     Command,
@@ -43,6 +45,7 @@ import type {
     LinkedSession,
     LinkedSessions,
     Sessions,
+    Compaction,
     Module,
     AppEvents,
     SettingField,
@@ -76,19 +79,39 @@ type Internal =
     | "approvals"
     | "guard"
     | "schedules"
+    | "sessionCleanup"
     | "background"
+    | "jobSupervision"
     | "goals"
     | "browsers"
     | "memory"
+    | "surfaces"
+    | "canSteer"
     | "toolNames"
     | "stopToolCall"
     | "waitsForLimit"
-    | "alertOwner";
+    | "alertOwner"
+    | "classifyRunOutcome"
+    | "redactHidden"
+    | "runtimeFacts";
 
 type PublicHost = Pick<PocketHost, keyof Host>;
 
 export const host = (real: PublicHost): Host => real;
 export const hostBack = (types: Host): PublicHost => types;
+
+// Approval observations are deliberately not an approval capability, even for code with the public host type.
+export function approvalsAreReadOnly(types: Host, source: ConversationId): void {
+    // @ts-expect-error No decision methods are exposed.
+    types.pendingApprovals.answer("id", { allow: true });
+    // @ts-expect-error No decision methods are exposed.
+    types.pendingApprovals.approve("id");
+    // @ts-expect-error No decision methods are exposed.
+    types.pendingApprovals.deny("id");
+    // @ts-expect-error Snapshot items cannot be mutated.
+    types.pendingApprovals.list(source)[0]!.state = "resolved";
+}
+
 /** A member of the real host that is neither public nor internal. */
 export const hostMembers = (member: Exclude<keyof PocketHost, keyof Host | Internal>): never =>
     member;
@@ -156,6 +179,8 @@ export const links = (real: RealLinkedSessions): LinkedSessions => real;
 export const linksBack = (types: LinkedSessions): RealLinkedSessions => types;
 export const sessions = (real: RealSessions): Sessions => real;
 export const sessionsBack = (types: Sessions): RealSessions => types;
+export const compaction = (real: RealCompaction): Compaction => real;
+export const compactionBack = (types: Compaction): RealCompaction => types;
 
 /** A module written against the public types is one the loader takes. */
 export const module = (types: Module): ExtensionModule => types;

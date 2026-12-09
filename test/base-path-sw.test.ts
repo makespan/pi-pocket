@@ -53,7 +53,7 @@ function worker(basePath: string) {
         fetch: async (url: string) => {
             fetched.push(url);
 
-            return { ok: true };
+            return { ok: true, json: async () => ({ device: "current" }) };
         },
     });
 
@@ -97,7 +97,7 @@ for (const basePath of ["", "/julian.rath", "/team/jakob.auer"]) {
             w.clients.shift();
         }
 
-        await w.dispatch("push", { data: { json: () => ({ title: "Done" }) } });
+        await w.dispatch("push", { data: { json: () => ({ title: "Done", device: "current" }) } });
         assert.equal(w.notifications[0]!.icon, basePath + "/icon.svg");
         assert.equal(w.notifications[0]!.data.url, basePath + "/");
         await w.click(basePath + "/s/12");
@@ -111,10 +111,11 @@ for (const basePath of ["", "/julian.rath", "/team/jakob.auer"]) {
             action: "allow",
             notification: {
                 close: () => {},
-                data: { url: basePath + "/", approval: { id: "approve-me" } },
+                data: { device: "current", url: basePath + "/", approval: { id: "approve-me" } },
             },
         });
-        assert.deepEqual(w.fetched, [basePath + "/api/approvals/approve-me"]);
+        assert.ok(w.fetched.includes(basePath + "/api/approvals/approve-me"));
+        assert.ok(w.fetched.every((path) => path.startsWith(basePath + "/api/")));
 
         if (basePath !== "") {
             await w.click("/someone.else/s/3");

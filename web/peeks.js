@@ -18,9 +18,12 @@ import {
     api,
     attempt,
     canSteer,
+    closeSheet,
+    filesShown,
     navigate,
     notify,
     openId,
+    peopleDocked,
     store,
     workspaceOrder,
 } from "./store.js";
@@ -145,13 +148,44 @@ export function peeksWanted(state = store.state) {
     );
 }
 
+/** Whether the wide peek column renders beside the conversation now (not replaced by another panel or board). */
+function peekColumnShown(state = store.state) {
+    const inConversation = state.conversationId !== null;
+    const placed = Boolean(state.board) || state.page !== null || Boolean(state.family);
+    const browsing =
+        inConversation &&
+        !placed &&
+        state.browserOpen &&
+        state.server?.extensions?.includes("pocket-browser") === true &&
+        !state.missing;
+    const filing = !placed && filesShown(state);
+    const paneling =
+        !placed &&
+        !browsing &&
+        !filing &&
+        state.extPanel !== null &&
+        inConversation &&
+        !state.missing;
+    const people = !placed && !browsing && !filing && !paneling && peopleDocked(state);
+
+    return (
+        !placed &&
+        peeksWanted(state) &&
+        PEEK_WIDE.matches &&
+        !browsing &&
+        !filing &&
+        !paneling &&
+        !people
+    );
+}
+
 /** Turn peek tiles on or off. Turned on where nothing would show yet, a notice says what will. */
 export function togglePeeks() {
     const on = !peeksOn();
 
     setPrefs({ peeks: on });
 
-    if (on && !PEEK_WIDE.matches && peekTiles().length === 0) {
+    if (on && !peekColumnShown() && peekTiles().length === 0) {
         notify(
             "info",
             "Peek tiles on: sessions show here while they work, wait for you, or finish.",
@@ -168,15 +202,19 @@ export function PeeksRailButton() {
     const on = peeksOn();
 
     return html`<button
-        class=${`rail-button rail-peeks ${on ? "open" : ""}`}
+        class=${`list-item menu-row tool-row rail-button rail-peeks ${on ? "open" : ""}`}
         data-part="rail-button"
         data-state=${railState(on)}
         title=${on ? "Hide peek tiles (Alt+P)" : "Peek at other sessions (Alt+P)"}
         aria-label="Peek tiles"
         aria-pressed=${on}
-        onClick=${togglePeeks}
+        onClick=${() => {
+            closeSheet();
+            togglePeeks();
+        }}
     >
         <${Icon} name="tiles" size=${19} />
+        <span class="tool-label">Peek tiles</span>
     </button>`;
 }
 
@@ -827,7 +865,7 @@ function tileProps(tiles, compact) {
                       ? `${someAgents(waitingAgents)} ${waitingAgents === 1 ? "needs" : "need"} you`
                       : `${someAgents(waitingAgents)} waiting`
                 : status === "limited"
-                  ? "waiting for a limit"
+                  ? "waiting to retry"
                   : status === "working"
                     ? session.busy || compact
                         ? "working"
@@ -905,8 +943,8 @@ function PeekColumn({ tiles, leaving = false }) {
                 props.length === 0 &&
                 html`<div class="peeks-empty">
                     <${Icon} name="tiles" size=${28} />
-                    <p>Other sessions show here while they work, wait for you, or finish.</p>
-                    <p class="muted small">Pinned sessions stay here. Alt+P hides this.</p>
+                    <p>Active, waiting, or pinned sessions appear here.</p>
+                    <p class="muted small">Alt+P to hide</p>
                 </div>`
             }
         </div>

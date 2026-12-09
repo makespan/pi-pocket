@@ -19,13 +19,16 @@ This page is the map. Read all of it, then only the pages that your task needs.
 | --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | Make a first extension, step by step                            | [Your first extension](extensions/first-extension.md)                                                           |
 | Know what the file must be, and how it loads and fails          | [Modules, loading, and errors](extensions/modules.md)                                                           |
+| Give PiP, the owner's assistant, your module's tools too        | [Extensions for PiP](extensions/modules.md#extensions-for-pip)                                                  |
 | Give Pi a tool                                                  | [Tools](extensions/tools.md)                                                                                    |
 | Add a rule to Pi's system prompt                                | [Prompt sections](extensions/prompt-sections.md)                                                                |
 | Check or change Pi's tool calls and answers                     | [Hooks](extensions/hooks.md)                                                                                    |
 | Use the app's services, and work with older servers             | [Using the host](extensions/host.md)                                                                            |
 | Start sessions, and send messages between them                  | [Starting and messaging sessions](extensions/linked-sessions.md)                                                |
 | Start an ordinary session, like New session                     | [Starting an ordinary session](extensions/sessions.md)                                                          |
+| Compact a session's context, as Compact does                    | [Compacting a session's context](extensions/compaction.md)                                                      |
 | Give a chat message or a feed's item to a session, as data      | [Delivering outside data](extensions/inbox.md)                                                                  |
+| Add a note for the model to a person's message                  | [Turn notes](extensions/turn-notes.md)                                                                          |
 | Add a kind of connection to the relay (a chat service, a feed)  | [Relay connectors](extensions/relay.md)                                                                         |
 | Add to the app: routes, a browser module, commands              | [Adding to the app](extensions/app.md)                                                                          |
 | Name how an input this module sends shows in the transcript     | [Adding to the app](extensions/app.md), [`web.presentEntry`](extensions/reference/web.md#presententry)          |
@@ -50,7 +53,7 @@ This page is the map. Read all of it, then only the pages that your task needs.
 **A drop-in** is a file in the drop-in folder, `~/.pi-pocket/extensions/` (the `extensions/` folder in the data folder). Use a drop-in for all that one person or one machine wants.
 
 - It stays when Pi Pocket updates.
-- It starts off. The owner turns it on in Menu → Extensions.
+- It starts off. In Menu → Extensions → **Installed**, select its name to inspect it. Only the owner can turn it on; selecting it does not run its code.
 - Drop-ins that other people wrote come from the gallery, and the owner can share their own there ([Publishing to the gallery](extensions/publishing.md)). The gallery can read a private index on GitHub, with a token ([A private index](extensions/publishing.md#a-private-index)).
 
 A drop-in runs inside the server, with the owner's rights. It can read `config.json`, with the owner's token, and each session. Lancet Guard never sees what its code does. Its browser module, if it has one, runs in the app's own page, with the rights of the person whose tab loads it. Before you ask the owner to turn on a drop-in, show the owner the whole module, its browser files too, and say what it does.

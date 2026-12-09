@@ -302,22 +302,29 @@ export async function readCapped(response: Response, max = MAX_BODY): Promise<st
     const chunks: Uint8Array[] = [];
     let size = 0;
 
-    while (reader !== undefined) {
-        const { done, value } = await reader.read();
+    try {
+        while (reader !== undefined) {
+            const { done, value } = await reader.read();
 
-        if (done) {
-            break;
+            if (done) {
+                break;
+            }
+
+            size += value.byteLength;
+
+            if (size > max) {
+                throw new Error("The answer is too large.");
+            }
+
+            chunks.push(value);
         }
+    } catch (error) {
+        // The rest is not read: the connection ends now, and a cancel that fails changes nothing.
+        reader?.cancel().catch(() => {});
 
-        size += value.byteLength;
-
-        if (size > max) {
-            void reader.cancel();
-
-            throw new Error("The answer is too large.");
-        }
-
-        chunks.push(value);
+        throw error;
+    } finally {
+        reader?.releaseLock();
     }
 
     return Buffer.concat(chunks).toString("utf8");
@@ -327,7 +334,8 @@ export async function readCapped(response: Response, max = MAX_BODY): Promise<st
 export const keyOf = (id: string): string =>
     createHash("sha1").update(id).digest("base64url").slice(0, 16);
 
-function retryAfterOf(response: Response): number {
+/** How long a 429's `Retry-After` asks to wait, in seconds or as a date, in ms: a minute when it says nothing usable. */
+export function retryAfterOf(response: Response): number {
     const header = response.headers.get("retry-after");
     const seconds = header === null ? NaN : Number(header);
 
@@ -365,6 +373,8 @@ function cut(value: string): string {
 }
 
 async function poll(context: RelayContext): Promise<void> {
+    context.signal.throwIfAborted();
+
     const address = String(context.values.url ?? "").trim();
     const state = context.state;
     const headers: Record<string, string> = {
@@ -419,7 +429,11 @@ async function poll(context: RelayContext): Promise<void> {
         throw new Error(`The feed failed with status ${response.status}.`);
     }
 
-    const feed = parseFeed(await readCapped(response));
+    const raw = await readCapped(response);
+
+    context.signal.throwIfAborted();
+
+    const feed = parseFeed(raw);
     const host = new URL(address).host;
     const seen = Array.isArray(state.seen) ? (state.seen as string[]) : undefined;
     const known = new Set(seen ?? []);
@@ -459,6 +473,7 @@ async function poll(context: RelayContext): Promise<void> {
     const etag = response.headers.get("etag");
     const lastModified = response.headers.get("last-modified");
 
+    context.signal.throwIfAborted();
     context.save({
         seen: [...keys, ...(seen ?? []).filter((key) => !keys.has(key))].slice(0, SEEN_LIMIT),
         ...(etag === null ? {} : { etag }),

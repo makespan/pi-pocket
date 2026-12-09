@@ -1,7 +1,14 @@
 import { appUrl } from "../base-path.js";
 import { useEffect, useLayoutEffect, useRef } from "preact/hooks";
 import { sessionActions } from "../extension-ui.js";
-import { deselectInList, selectedInList, selectFromList, setArchived } from "../sessions.js";
+import { finishedUnseen } from "../seen.js";
+import {
+    deselectInList,
+    markRead,
+    selectedInList,
+    selectFromList,
+    setArchived,
+} from "../sessions.js";
 import {
     actions,
     attempt,
@@ -12,6 +19,7 @@ import {
     navigate,
     notify,
     scoped,
+    sessionUnread,
     setUnread,
     store,
 } from "../store.js";
@@ -73,13 +81,12 @@ function sessionItems(session) {
                 opens: true,
                 run: () => store.set({ sheet: { type: "rename", id } }),
             },
-            starts && { label: "Fork", hint: "up to the last reply", run: () => fork(id) },
+            starts && { label: "Fork", run: () => fork(id) },
             starts && { label: "New session in this folder", run: () => newIn(session.cwd) },
             starts &&
                 store.state.server?.authenticationMode !== "external" &&
                 collab() && {
                     label: "Share",
-                    hint: "invite someone",
                     opens: true,
                     run: () => store.set({ sheet: { type: "invite", session: id } }),
                 },
@@ -92,21 +99,24 @@ function sessionItems(session) {
             },
             pinned &&
                 pins[0] !== id && {
-                    label: "Move to top",
-                    hint: "of the pinned",
+                    label: "Move pin to top",
                     run: () => movePin(id, false),
                 },
             pinned &&
                 pins.at(-1) !== id && {
-                    label: "Move to bottom",
-                    hint: "of the pinned",
+                    label: "Move pin to bottom",
                     run: () => movePin(id, true),
                 },
-            !session.archived && {
-                label: isUnread(id) ? "Mark read" : "Mark unread",
-                hint: "this browser",
-                run: () => setUnread(id, !isUnread(id)),
-            },
+            // Read for any reason (a mark, a finished run not seen, new chat) offers Mark read, which clears all of them:
+            // rows have no hover button for it.
+            !session.archived &&
+                (isUnread(id) || finishedUnseen(session) || (collab() && sessionUnread(session))
+                    ? { label: "Mark read", hint: "this browser", run: () => markRead([session]) }
+                    : {
+                          label: "Mark unread",
+                          hint: "this browser",
+                          run: () => setUnread(id, true),
+                      }),
         ],
         sessionActions().map((action) => ({
             label: action.label,
@@ -120,7 +130,7 @@ function sessionItems(session) {
                       hint: `${selectedInList()} selected`,
                       run: deselectInList,
                   }
-                : { label: "Select", hint: "then add others", run: () => selectFromList(id) },
+                : { label: "Select", run: () => selectFromList(id) },
             steer && {
                 label: session.archived ? "Unarchive" : "Archive",
                 run: () => setArchived([id], !session.archived),

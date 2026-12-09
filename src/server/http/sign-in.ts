@@ -33,7 +33,8 @@ export async function login(
     const form = posted
         ? new URLSearchParams((await readBody(request, 10_000)).toString("utf8"))
         : url.searchParams;
-    const token = form.get("token") ?? "";
+    const once = form.get("once");
+    const token = (once === null ? form.get("token") : auth.redeemSignInLink(once)) ?? "";
     const next = loginNext(form.get("next"), auth.basePath);
     const signingIn = auth.tokenUser(token);
 
@@ -44,7 +45,9 @@ export async function login(
             page(
                 auth.basePath,
                 "Pi Pocket",
-                `<h1>Link expired</h1><p>That login link is not valid. Use the link Pi Pocket prints when it starts, or ask someone signed in for a new invite.</p>`,
+                once === null
+                    ? `<h1>Link expired</h1><p>That login link is not valid. Use the link Pi Pocket prints when it starts, or ask someone signed in for a new invite.</p><p><a href="${appPath(auth.basePath, "/")}">Back to sign in</a></p>`
+                    : `<h1>Link expired</h1><p>This one-time sign-in link was used already, or it is more than a minute old. Open Pi Pocket again from its icon in the menu bar or the notification area.</p><p><a href="${appPath(auth.basePath, "/")}">Back to sign in</a></p>`,
             ),
             "text/html; charset=utf-8",
         );
@@ -52,7 +55,9 @@ export async function login(
 
     const current = auth.user(request);
 
-    if (!posted && current !== undefined && current.id !== signingIn.id) {
+    // The question below would put the token in the page. A one-time link is the owner's own app window, which signs in
+    // as the owner, so it switches without asking.
+    if (!posted && once === null && current !== undefined && current.id !== signingIn.id) {
         // Signed in as someone else: switching takes a tap, so a link on another site cannot do it unnoticed.
         return send(
             response,
@@ -67,7 +72,9 @@ export async function login(
         );
     }
 
-    setAuthCookie(request, response, token, auth.basePath);
+    const switched = auth.switchBrowser(request, signingIn);
+
+    setAuthCookie(request, response, token, auth.basePath, { clearPush: switched });
     response.writeHead(303, { location: next });
     response.end();
 
@@ -88,6 +95,7 @@ export async function join(
         }
 
         const form = new URLSearchParams((await readBody(request, 10_000)).toString("utf8"));
+        const switched = auth.switchBrowserForInvite(request, code);
         const redeemed = auth.redeem(code, form.get("name") ?? "");
 
         if (redeemed === undefined) {
@@ -110,7 +118,7 @@ export async function join(
             app.config.updateUser(redeemed.user.id, { tunnel });
         }
 
-        setAuthCookie(request, response, redeemed.token, auth.basePath);
+        setAuthCookie(request, response, redeemed.token, auth.basePath, { clearPush: switched });
         response.writeHead(303, { location: appPath(auth.basePath, "/") });
         response.end();
 
@@ -126,7 +134,7 @@ export async function join(
             page(
                 auth.basePath,
                 "Pi Pocket",
-                "<h1>Invite expired</h1><p>Each invite works once, and only until it expires. Ask for a new one.</p>",
+                `<h1>Invite expired</h1><p>Each invite works once, and only until it expires. Ask for a new one.</p><p><a href="${appPath(auth.basePath, "/")}">Back to sign in</a></p>`,
             ),
             "text/html; charset=utf-8",
         );

@@ -199,11 +199,12 @@ test("opaque codemode approval IDs keep encoded slashes at root and under mounte
             context,
         );
         const response = await call(app, `/api/approvals/${encodeURIComponent(id)}`, {
-            allow: true,
+            allow: false,
+            source: "app",
         });
 
         assert.equal(response.status, 200, app.basePath || "root");
-        assert.equal((await answered).allow, true);
+        assert.equal((await answered).allow, false);
         assert.equal(
             requestPath(app.url("/api/approvals/a%2F..%2Fb"), app.basePath, true),
             undefined,
@@ -323,6 +324,12 @@ test("root and mounted pages have prefix-aware assets, import maps, CSP hashes, 
         assert.equal(manifest.scope, app.url("/"));
         assert.equal(manifest.start_url, app.url("/"));
         assert.equal(manifest.share_target.action, app.url("/share"));
+        assert.equal(manifest.shortcuts[0].url, app.url("/?assistant=1"));
+        assert.ok(
+            manifest.shortcuts[0].icons.every((icon: { src: string }) =>
+                icon.src.startsWith(app.url("/")),
+            ),
+        );
         assert.ok(
             manifest.icons.every((icon: { src: string }) => icon.src.startsWith(app.url("/"))),
         );

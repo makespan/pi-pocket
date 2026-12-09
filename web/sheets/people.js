@@ -218,8 +218,8 @@ export function InviteSheet({ session = null }) {
         <p class="muted small">
             ${
                 asOwner
-                    ? "Scan this on your other device, or send it the link. That device signs in as you, the owner. It works once and expires in 15 minutes."
-                    : `Scan this on the other device, or send it the link. It works once and expires ${lasting}. Whoever joins sees ${where}.`
+                    ? "Signs the other device in as you (owner). Single-use, expires in 15 min."
+                    : `Single-use · expires ${lasting} · sees ${where}.`
             }
         </p>
         ${
@@ -258,15 +258,14 @@ export function InviteSheet({ session = null }) {
                             <span>${invite.code.slice(0, 5)}</span>
                             <span>${invite.code.slice(5)}</span>
                         </div>
-                        <div class="muted small">
-                            Or enter it on the other device's sign-in screen.
-                        </div>
+                        <div class="muted small">Enter on the sign-in screen.</div>
                     </div>
                     </div>
                     <div class="row">
                         <input
                             class="mono"
                             readonly
+                            aria-label="Invite link"
                             value=${invite.url}
                             onFocus=${(event) => event.currentTarget.select()}
                         />
@@ -294,7 +293,13 @@ export function InviteSheet({ session = null }) {
                   ? html`<p class="muted small">No invite yet. Tap New invite to try again.</p>`
                   : html`<${Loader} label="Making an invite" />`
         }
-        <button class="button wide" onClick=${create}>New invite</button>
+        <button
+            class="button wide"
+            disabled=${!invite && !failed}
+            onClick=${() => create()}
+        >
+            New invite
+        </button>
         ${!collab() && html`<${PeopleList} />`}
     <//>`;
 }

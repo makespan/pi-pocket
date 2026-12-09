@@ -35,7 +35,7 @@ export default function createMyWords() {
 
 Set `subagents: "always"` on a tool that every subagent needs. When Pi starts a subagent with a `tools` list, Pi Pocket adds the marked tools that the session enables, from the extensions that run there, once each. It never adds an extension: a tool from one removed for subagents, or left out of a session's fixed extension list, does not come along. Without a tool list, nothing changes. The tool's prompt and spawn result do not mention the marker or the tools it adds.
 
-A marked tool with `deferred: true` is offered at once when the subagent has a tool list: a subagent has no tool search. A tool that only scripts call keeps that rule, and brings codemode with it. Sending more work to an existing subagent does not change its tools.
+A marked tool with `deferred: true` is offered at once when the subagent has a tool list: a subagent with a tool list has no tool search. A tool that only scripts call keeps that rule, and brings codemode with it. Sending more work to an existing subagent does not change its tools.
 
 Pi Durable's `defineTool` does not type this Pi Pocket option. Add it after `defineTool`, as with `annotations`:
 
@@ -55,6 +55,7 @@ Since 0.29.0, experimental: it can change in a minor release. This is an additio
 - Pi Durable 1.2 renamed the result field `content` to `output`. Pi Pocket still reads `content` from what `execute` of a drop-in's tool returns, but new code must use `output`. A hook (`afterTool`) or a wrap (`wrapTool`) that reads or returns a result must use `output` too. A module that returns `output` exports `pocketApi = 2` ([API versions](reference/api-versions.md)): Pi Pocket 0.18 then refuses it with a clear message.
 - To give the model an error, throw an `Error`. The model gets its message as an error result.
 - `api.output(text)` streams output while the tool runs. When `execute` returns no `output`, this output becomes the result.
+- Since Pi 1.6 (Pi Pocket 0.30.0), `execute` can return a park in place of a result, as Pi Durable's README tells; since Pi 1.7 (Pi Pocket 0.31.0), parks are tagged (`{ kind: "sleep", … }` or `{ kind: "wait", … }`). A park has no result fields: a wrap (`wrapTool`) that reads a result must let a park through. A call from a codemode script cannot park: Pi Pocket calls the tool's `cancel`, and the script's call fails with an error.
 
 ## Restarts and replays
 

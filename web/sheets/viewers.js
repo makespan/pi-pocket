@@ -26,8 +26,36 @@ function themeQuery() {
     })}`;
 }
 
+/** Whether this person may delete an artifact: anyone who steers the session, as the server checks. */
+const mayDelete = (me) => me?.role !== undefined && me.role !== "viewer";
+
+/** Resolves true when it is gone. */
+export function deleteArtifact(conversationId, artifact) {
+    const count = artifact.versions.length;
+    const what =
+        count > 1 ? `“${artifact.title}” and all ${count} versions` : `“${artifact.title}”`;
+
+    if (
+        !confirm(
+            `Delete ${what}? Its links and its cards in replies stop working. Pi's own messages that made it still hold the text Pi sent. This cannot be undone.`,
+        )
+    ) {
+        return Promise.resolve(false);
+    }
+
+    return attempt(async () => {
+        await api(`c/${conversationId}/artifacts/${encodeURIComponent(artifact.id)}`, undefined, {
+            method: "DELETE",
+        });
+        notify("info", `Deleted ${artifact.title}.`);
+
+        return true;
+    }).then((done) => done === true);
+}
+
 export function ArtifactsSheet() {
-    const { artifacts } = store.state.view;
+    const { artifacts, conversation } = store.state.view;
+    const canDelete = mayDelete(store.state.me);
     const items = [...artifacts].sort(
         (a, b) => (b.versions.at(-1)?.createdAt ?? 0) - (a.versions.at(-1)?.createdAt ?? 0),
     );
@@ -36,28 +64,41 @@ export function ArtifactsSheet() {
         ${
             items.length === 0 &&
             html`<p class="muted">
-                No artifacts yet. Ask Pi to build something you can look at: a chart, a demo, a game.
+                No artifacts yet. Ask Pi to create a chart, demo, or page.
             </p>`
         }
         <div class="artifact-grid">
             ${items.map((artifact) =>
                 [...artifact.versions].reverse().map(
-                    (version) => html`<button
-                        class="artifact-card"
-                        onClick=${() => openSheet({ type: "viewer", id: artifact.id, version: version.version })}
-                    >
-                        <span class="artifact-cover" aria-hidden="true">
-                            <${Icon} name="file" size=${28} />
-                            <span>${artifact.type}</span>
-                        </span>
-                        <span class="artifact-info">
-                            <span class="artifact-name">${artifact.title}</span>
-                            <span class="muted small mono">${artifact.id}</span>
-                            <span class="muted small mono">
-                                ${artifact.type} v${version.version} · ${formatBytes(version.size)} · ${timeAgo(version.createdAt)}
+                    (version) => html`<div class="artifact-tile">
+                        <button
+                            class="artifact-card"
+                            onClick=${() => openSheet({ type: "viewer", id: artifact.id, version: version.version })}
+                        >
+                            <span class="artifact-cover" aria-hidden="true">
+                                <${Icon} name="file" size=${28} />
+                                <span>${artifact.type}</span>
                             </span>
-                        </span>
-                    </button>`,
+                            <span class="artifact-info">
+                                <span class="artifact-name">${artifact.title}</span>
+                                <span class="muted small mono">${artifact.id}</span>
+                                <span class="muted small mono">
+                                    ${artifact.type} v${version.version} · ${formatBytes(version.size)} · ${timeAgo(version.createdAt)}
+                                </span>
+                            </span>
+                        </button>
+                        ${
+                            canDelete &&
+                            html`<button
+                                class="icon-button artifact-delete"
+                                title="Delete this artifact"
+                                aria-label=${`Delete ${artifact.title}`}
+                                onClick=${() => deleteArtifact(conversation.id, artifact)}
+                            >
+                                <${Icon} name="trash" size=${16} />
+                            </button>`
+                        }
+                    </div>`,
                 ),
             )}
         </div>
@@ -88,6 +129,11 @@ export function ArtifactViewer({ id, version }) {
     // The Design canvas (a built-in module) shows an HTML page with its versions, comments, and tweaks.
     const designable =
         artifact?.type === "html" && browserModuleState("design")?.status === "ready";
+    // Not in the session, and listed as deleted: someone deleted it.
+    const deleted = artifact === undefined && Object.hasOwn(view.artifactsEnded ?? {}, id);
+
+    const remove = () =>
+        deleteArtifact(view.conversation.id, artifact).then((done) => done && closeSheet());
 
     const openInDesign = () => {
         dispatchEvent(
@@ -136,29 +182,45 @@ export function ArtifactViewer({ id, version }) {
                 </button>`
             }
             ${
-                shareable &&
                 artifact &&
+                me?.role !== undefined &&
                 html`<button
                     class="button small"
-                    title="Publish it to anyone with a link"
+                    title=${shareable ? "Download or publish a link" : "Download this artifact"}
                     onClick=${() => openSheet({ type: "artifact-share", id, version: shown })}
                 >
                     Share
                 </button>`
             }
             <a class="button small" href=${src} target="_blank" rel="noopener">Open tab</a>
-            <button class="icon-button" onClick=${closeSheet} aria-label="Close">
+            ${
+                mayDelete(me) &&
+                artifact &&
+                html`<button
+                    class="icon-button danger"
+                    title="Delete this artifact"
+                    aria-label="Delete this artifact"
+                    onClick=${remove}
+                >
+                    <${Icon} name="trash" />
+                </button>`
+            }
+            <button class="icon-button viewer-close" onClick=${closeSheet} aria-label="Close">
                 <${Icon} name="close" />
             </button>
         </header>
-        <iframe
-            ref=${frame}
-            key=${`${src}#${nonce}`}
-            src=${src}
-            sandbox="allow-scripts allow-forms allow-modals allow-popups allow-pointer-lock allow-downloads"
-            allow="fullscreen; clipboard-write; accelerometer; gyroscope"
-            title=${artifact?.title ?? id}
-        ></iframe>
+        ${
+            deleted
+                ? html`<p class="muted viewer-gone">This artifact was deleted.</p>`
+                : html`<iframe
+                      ref=${frame}
+                      key=${`${src}#${nonce}`}
+                      src=${src}
+                      sandbox="allow-scripts allow-forms allow-modals allow-popups allow-pointer-lock allow-downloads"
+                      allow="fullscreen; clipboard-write; accelerometer; gyroscope"
+                      title=${artifact?.title ?? id}
+                  ></iframe>`
+        }
     </div>`;
 }
 
@@ -219,6 +281,17 @@ export function ArtifactShareSheet({ id, version }) {
     const makingNow = useRef(false);
     // As the server checks: only people who steer and see every session publish or end a link.
     const steer = me?.role !== undefined && me.role !== "viewer" && me.sessions === undefined;
+    const selectedVersion = version ?? artifact?.versions.at(-1)?.version;
+    const assets = artifact?.versions.find((each) => each.version === selectedVersion)?.assets ?? 0;
+    const downloadHref = `/api/c/${view.conversation.id}/artifacts/${encodeURIComponent(id)}/download${selectedVersion !== undefined ? `?version=${selectedVersion}` : ""}`;
+    const format =
+        assets > 0
+            ? `ZIP (${assets} ${assets === 1 ? "asset" : "assets"})`
+            : artifact?.type === "markdown"
+              ? "Markdown (.md)"
+              : artifact?.type === "svg"
+                ? "SVG (.svg)"
+                : "HTML (.html)";
 
     const load = () =>
         attempt(async () => {
@@ -228,7 +301,11 @@ export function ArtifactShareSheet({ id, version }) {
             setBase(result.base ?? null);
         });
 
-    useEffect(() => void load(), []);
+    useEffect(() => {
+        if (steer) {
+            void load();
+        }
+    }, [steer]);
 
     // One share per tap: a second tap while the first is on its way would publish another.
     const make = () => {
@@ -271,69 +348,85 @@ export function ArtifactShareSheet({ id, version }) {
         onClose=${() => (fromDesign ? closeSheet() : openSheet({ type: "viewer", id, version }))}
         wide=${true}
     >
-        <p class="muted small">
-            A published page needs no sign-in: anyone with its address can open it. It is the artifact's own sandboxed
-            page, which still cannot reach this app or its cookies.
-        </p>
+        <div class="hook">
+            <div class="hook-head">
+                <strong class="grow">Download</strong>
+                <span class="muted small">${format}</span>
+            </div>
+            <div class="hook-actions">
+                <span class="muted small grow">
+                    Saves locally without publishing a link.
+                </span>
+                <a class="button" href=${downloadHref} download>
+                    ${selectedVersion !== undefined ? `Download v${selectedVersion}` : "Download"}
+                </a>
+            </div>
+        </div>
         ${
             steer &&
-            html`<div class="hook-form">
-                <div class="field">
-                    <div class="label">Shows</div>
-                    <div class="segmented">
-                        <button
-                            class=${pin ? "on" : ""}
-                            aria-pressed=${pin}
-                            onClick=${() => setPin(true)}
-                        >
-                            Version ${version ?? artifact?.versions.at(-1)?.version ?? 1}
-                        </button>
-                        <button
-                            class=${pin ? "" : "on"}
-                            aria-pressed=${!pin}
-                            onClick=${() => setPin(false)}
-                        >
-                            Newest
-                        </button>
-                    </div>
-                    <div class="muted small">
-                        ${pin ? "Stays at this version, whatever you publish after." : "Follows the artifact: every new version shows here too."}
-                    </div>
-                </div>
-                <div class="field">
-                    <div class="label">Lasts</div>
-                    <div class="segmented">
-                        ${SHARE_LIFE.map(
-                            ([hours, label]) => html`<button
-                                class=${life === hours ? "on" : ""}
-                                aria-pressed=${life === hours}
-                                onClick=${() => setLife(hours)}
+            html`<p class="muted small">
+                    Anyone with the link can view this page without signing in. It runs sandboxed with no access to Pi Pocket.
+                </p>
+                <div class="hook-form">
+                    <div class="field">
+                        <div class="label">Shows</div>
+                        <div class="segmented">
+                            <button
+                                class=${pin ? "on" : ""}
+                                aria-pressed=${pin}
+                                onClick=${() => setPin(true)}
                             >
-                                ${label}
-                            </button>`,
-                        )}
+                                Version ${version ?? artifact?.versions.at(-1)?.version ?? 1}
+                            </button>
+                            <button
+                                class=${pin ? "" : "on"}
+                                aria-pressed=${!pin}
+                                onClick=${() => setPin(false)}
+                            >
+                                Newest
+                            </button>
+                        </div>
+                        <div class="muted small">
+                            ${pin ? "Pinned to this version." : "Always shows the latest version."}
+                        </div>
                     </div>
+                    <div class="field">
+                        <div class="label">Lasts</div>
+                        <div class="segmented">
+                            ${SHARE_LIFE.map(
+                                ([hours, label]) => html`<button
+                                    class=${life === hours ? "on" : ""}
+                                    aria-pressed=${life === hours}
+                                    onClick=${() => setLife(hours)}
+                                >
+                                    ${label}
+                                </button>`,
+                            )}
+                        </div>
+                    </div>
+                    <button class="button primary" disabled=${making} onClick=${make}>
+                        ${making ? "Publishing…" : "Publish link"}
+                    </button>
                 </div>
-                <button class="button primary" disabled=${making} onClick=${make}>
-                    ${making ? "Publishing…" : "Publish link"}
-                </button>
-            </div>`
+                ${!list && html`<${Loader} label="Reading the links" />`}
+                ${list?.length === 0 && html`<p class="muted small">No published links yet.</p>`}
+                ${list?.map((share) =>
+                    ShareRow({
+                        share,
+                        base,
+                        fresh: fresh === share.token,
+                        canEnd: steer,
+                        onRevoke: () => revoke(share),
+                    }),
+                )}
+                ${
+                    base
+                        ? ""
+                        : html`<p class="muted small">
+                              Links use ${location.origin} and require network access to this server.
+                          </p>`
+                }`
         }
-        ${!list && html`<${Loader} label="Reading the links" />`}
-        ${
-            list?.length === 0 &&
-            html`<p class="muted small">No link yet. A published page stays out of the app, and out of everything an invite to this session gave.</p>`
-        }
-        ${list?.map((share) =>
-            ShareRow({
-                share,
-                base,
-                fresh: fresh === share.token,
-                canEnd: steer,
-                onRevoke: () => revoke(share),
-            }),
-        )}
-        ${base ? "" : html`<p class="muted small">Links start at ${location.origin}, so whoever opens one must be able to reach it: a tunnel's address works for anyone.</p>`}
     <//>`;
 }
 

@@ -11,7 +11,8 @@ import { helloUser } from "./config.ts";
 import { describe, HttpError } from "./errors.ts";
 import { createApi } from "./http/api.ts";
 import { artifact } from "./http/artifacts.ts";
-import { assetUser, publicArtifactBundle } from "./http/artifact-assets.ts";
+import { assetUser } from "./http/artifact-assets.ts";
+import { publicArtifactBundle } from "./http/artifacts.ts";
 import { appleTouchIcon, iconAddress, iconRoute } from "./http/icon-route.ts";
 import { extensionFile } from "./http/extension-routes.ts";
 import { hookRoute } from "./http/hook-routes.ts";
@@ -51,7 +52,7 @@ function pageFacts(
 
 export function createHandler(options: HttpOptions) {
     const { app, externalAuth } = options;
-    const auth = new Auth(app.config, externalAuth, app.basePath);
+    const auth = new Auth(app.config, app.pushStore, externalAuth, app.basePath);
 
     app.authenticationMode = auth.external ? "external" : "pairing";
     const api = createApi(options, auth);

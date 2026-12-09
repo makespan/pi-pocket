@@ -23,8 +23,10 @@ import {
     AgentDoc,
     AssistantEntry,
     CompactionEntry,
+    type CompactionPolicy,
     type ConversationId,
     type Cursor,
+    DEFAULT_COMPACTION_POLICY,
     defineTask,
     InboxDoc,
     LiveDoc,
@@ -34,6 +36,7 @@ import {
     type Tx,
 } from "@earendil-works/pi-durable";
 import type { PocketApp } from "./app.ts";
+import { normalCompactionReserve } from "./compaction.ts";
 import type { User } from "./config.ts";
 import { AuthorsDoc, FollowsDoc, PipAskedDoc, SessionsDoc } from "./docs.ts";
 import { presentationOptions, presentationPip } from "./entry-presentation.ts";
@@ -58,7 +61,10 @@ export const PIP_EXTENSION = "pocket-pip";
 export const PIP_NAME = "PiP";
 /**
  * The extensions PiP runs with, in order. Not the system prompt (PiP's extension has its own) nor anything that works
- * on files and commands beyond reading: PiP hands hands-on work to sessions.
+ * on files and commands beyond reading: PiP hands hands-on work to sessions. None has an `afterRun` hook: assistant mode's
+ * `seenAt` needs a run's inputs to settle in the commit that ends the run (`assistant-turns.ts`, `app.ts` `#endedBy`).
+ * After them come the extensions of the modules that send theirs to PiP too (`export const pip = true`), which the
+ * loader refuses with such a hook (`reload.ts`).
  */
 export const PIP_EXTENSIONS = [
     "coding-tools",
@@ -369,7 +375,7 @@ export class Pip {
                 init: async (tx, id) => {
                     const agent = await tx.doc(AgentDoc, id);
 
-                    agent.extensions = [...PIP_EXTENSIONS];
+                    agent.extensions = this.extensions();
                     agent.tools = { remove: [...PIP_WITHOUT] };
                     (await tx.doc(SessionsDoc)).items[String(id)] = {
                         title: PIP_NAME,
@@ -384,6 +390,9 @@ export class Pip {
             context,
         );
 
+        // A module that came or went while it was made: `tuneAll` may not list this PiP yet.
+        await this.#tune(conversation.id);
+
         return conversation.id;
     }
 
@@ -392,36 +401,88 @@ export class Pip {
      * the panel then runs with it too (its hook that hides values, say).
      */
     async tuneAll(log: (line: string) => void): Promise<void> {
-        for (const [id, meta] of Object.entries(this.#app.sessionCatalogue())) {
-            if (meta.pip === undefined) {
-                continue;
-            }
+        const ids = Object.entries(this.#app.sessionCatalogue())
+            .filter(([, meta]) => meta.pip !== undefined)
+            .map(([id]) => id);
 
-            // One that fails is logged, and the others still get theirs.
-            try {
-                await this.#tune(Number(id) as unknown as ConversationId);
-            } catch (error) {
-                log(
-                    `PiP ${id} could not be brought up to date: ${error instanceof Error ? error.message : String(error)}`,
-                );
-            }
-        }
+        await Promise.all(
+            ids.map(async (id) => {
+                // One that fails is logged, and the others still get theirs.
+                try {
+                    await this.#tune(Number(id) as unknown as ConversationId);
+                } catch (error) {
+                    log(
+                        `PiP ${id} could not be brought up to date: ${error instanceof Error ? error.message : String(error)}`,
+                    );
+                }
+            }),
+        );
     }
 
-    /** Give PiP the extensions and tools this version runs it with, when it has others (made by an older one). */
-    async #tune(id: ConversationId): Promise<void> {
-        const agent = await this.#app.agentState(id);
-        const want = JSON.stringify({ extensions: PIP_EXTENSIONS, tools: { remove: PIP_WITHOUT } });
+    /**
+     * What PiP runs with: its own extensions, then those of the modules that are on and send theirs to PiP too. A module
+     * turned off takes its extensions from the registry, so PiP has them no more, also before the next tune.
+     */
+    extensions(): string[] {
+        const added = this.#app.loader
+            .pipExtensions()
+            .filter((name) => !PIP_EXTENSIONS.includes(name));
 
-        if (JSON.stringify({ extensions: agent?.extensions, tools: agent?.tools }) === want) {
-            return;
+        return [...PIP_EXTENSIONS, ...new Set(added)];
+    }
+
+    /** Normal per-model compaction overrides so ordinary-session thresholds never affect PiP. */
+    #pipCompaction(): { modelOverrides: Record<string, Partial<CompactionPolicy>> } | undefined {
+        const modelOverrides: Record<string, Partial<CompactionPolicy>> = {};
+
+        for (const spec of Object.keys(this.#app.config.modelAutoCompactAt).sort()) {
+            const slash = spec.indexOf("/");
+            const model =
+                slash > 0
+                    ? this.#app.models.getModel(spec.slice(0, slash), spec.slice(slash + 1))
+                    : undefined;
+
+            if (model !== undefined) {
+                modelOverrides[spec] = {
+                    reserveTokens: normalCompactionReserve(this.#app.settings, model),
+                    backgroundTokens: DEFAULT_COMPACTION_POLICY.backgroundTokens,
+                };
+            }
         }
 
+        return Object.keys(modelOverrides).length === 0 ? undefined : { modelOverrides };
+    }
+
+    /** Give PiP the extensions, tools, and compaction isolation this version runs it with. */
+    async #tune(id: ConversationId): Promise<void> {
+        // Compared in the commit, not with the app's copy of the agent, which a commit just made may not have reached:
+        // two tunes close together then both see what is stored. One that changes nothing writes nothing.
         await this.#app.harness.commit(async (tx) => {
             const state = await tx.doc(AgentDoc, id);
+            const extensions = this.extensions();
+            const compaction = this.#pipCompaction();
+            const want = JSON.stringify({
+                extensions,
+                tools: { remove: PIP_WITHOUT },
+                compaction,
+            });
 
-            state.extensions = [...PIP_EXTENSIONS];
-            state.tools = { remove: [...PIP_WITHOUT] };
+            if (
+                JSON.stringify({
+                    extensions: state.extensions,
+                    tools: state.tools,
+                    compaction: state.compaction,
+                }) !== want
+            ) {
+                state.extensions = extensions;
+                state.tools = { remove: [...PIP_WITHOUT] };
+
+                if (compaction === undefined) {
+                    delete state.compaction;
+                } else {
+                    state.compaction = compaction;
+                }
+            }
         }, context);
     }
 
@@ -1613,8 +1674,24 @@ export class Pip {
             .join("\n");
 
         const part = answerPart(text.trim(), 0, id);
+        const outcome =
+            state === "finished" ? await this.#outcomeNote(id, last.id, text, last.stopReason) : "";
 
-        return `${name} ${state}. Pi's last answer:\n${fenced(part.text)}${part.note === undefined ? "" : `\n${part.note}`}`;
+        return `${name} ${state}. Pi's last answer:\n${fenced(part.text)}${part.note === undefined ? "" : `\n${part.note}`}${outcome}`;
+    }
+
+    async #outcomeNote(
+        id: ConversationId,
+        answerId: number,
+        text: string,
+        stopReason: string | undefined,
+    ): Promise<string> {
+        const label =
+            stopReason === "stop"
+                ? await this.#app.classifyRunOutcome(id, answerId, text)
+                : undefined;
+
+        return label === undefined ? "" : `\nReported outcome: ${label}.`;
     }
 
     /**
@@ -1723,20 +1800,26 @@ export class Pip {
         }
 
         const answerId = settled.answer;
-        let text = "";
+        let message: AssistantMessage | undefined;
 
         await runtime.commit(async (tx) => {
-            text = textOf(
-                (await tx.entry(AssistantEntry, answerId))?.model?.[0] as
-                    AssistantMessage | undefined,
-            );
+            message = (await tx.entry(AssistantEntry, answerId))?.model?.[0] as
+                AssistantMessage | undefined;
 
             return undefined;
         }, context);
 
-        const part = answerPart(text.trim(), 0, input.sessionId);
+        const answer = message as AssistantMessage | undefined;
+        const text = textOf(answer);
+        const part = answerPart(text, 0, input.sessionId);
+        const outcome = await this.#outcomeNote(
+            input.sessionId,
+            Number(answerId),
+            text,
+            answer?.stopReason,
+        );
 
-        return `${name} answered your message:\n${fenced(part.text || "(no text)")}${part.note === undefined ? "" : `\n${part.note}`}`;
+        return `${name} answered your message:\n${fenced(part.text || "(no text)")}${part.note === undefined ? "" : `\n${part.note}`}${outcome}`;
     }
 
     /** Mark this follow as reported in PiP's list, where it stays a while so a replayed call does not follow again. */
@@ -1764,9 +1847,20 @@ export class Pip {
 
         // PiP turned off keeps its follows: a report waits until it is on again, as its schedules, watches, and hooks
         // do, so no run starts in its conversation without its rules and tools.
-        const person = this.#app.config.userById(input.userId);
+        const person = this.#app.steeringUser(pipId, input.userId);
+        const canReport = () =>
+            this.#app.steeringUser(input.sessionId, input.userId) !== undefined &&
+            this.ownerOf(pipId) === input.userId;
 
-        if (person !== undefined && !this.available(person)) {
+        if (person === undefined || !canReport()) {
+            return runtime.commit(async (tx) => {
+                await this.#settleFollow(tx, pipId, Number(runtime.taskId));
+
+                return finished;
+            }, context);
+        }
+
+        if (!this.available(person)) {
             return runtime.sleepUntil(
                 runtime.now() + this.holdMs,
                 { phase: "report", text },
@@ -1780,7 +1874,7 @@ export class Pip {
         // The report says what the session did: PiP has looked at it.
         this.#looked(pipId, input.sessionId);
 
-        if (pip !== undefined) {
+        if (pip !== undefined && canReport()) {
             try {
                 if (this.#app.spend.heldBack(pipId, input.userId) === undefined) {
                     await pip.submit(

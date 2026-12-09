@@ -295,8 +295,8 @@ test(
 
         // The Running now board asks the server for what runs, every two seconds while it shows.
         await page.evaluate(`
-            const { openRunning } = await import(${JSON.stringify(mount + "/store.js")});
-            openRunning();
+            const { toggleBoard } = await import(${JSON.stringify(mount + "/sessions.js")});
+            toggleBoard("running");
             return "{}";
         `);
         await until(

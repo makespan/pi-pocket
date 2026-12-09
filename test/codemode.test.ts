@@ -81,7 +81,12 @@ function fakeApi(tools: ToolRegistration[], extensions: ReturnType<typeof define
     };
 }
 
-const host = { approvals: new Approvals(() => undefined) } as unknown as PocketHost;
+const host = {
+    approvals: new Approvals(
+        () => undefined,
+        () => false,
+    ),
+} as unknown as PocketHost;
 const codemodeTool = createCodemode(host).tools![0]!;
 
 const run = async (fake: Fake, code: string) => {
@@ -147,6 +152,28 @@ test("nested calls are checked like direct ones: hooks that rewrite or block, an
     assert.equal(values[2], "ran rewritten ✓");
 });
 
+test("a nested call cannot park (Pi Durable 1.6): the tool's cancel runs, and the call fails", async () => {
+    const cancelled: unknown[] = [];
+    const waits = defineTool({
+        name: "waits",
+        description: "Waits for a wake",
+        parameters: obj({}, { open: true }),
+        execute: async () => ({
+            kind: "sleep",
+            checkpoint: { step: 1 },
+            until: Date.now() + 60_000,
+        }),
+        cancel: async (_args, api) => void cancelled.push(api.checkpoint),
+    });
+    const result = await run(
+        fakeApi([waits]),
+        `try { await tools.waits({}); return "no error"; } catch (error) { return error.message; }`,
+    );
+
+    assert.match(result.text, /Tool waits waits to be woken, which a codemode script cannot do/);
+    assert.deepEqual(cancelled, [{ step: 1 }]);
+});
+
 test("store() values last across scripts; failed scripts keep their output and change nothing", async () => {
     const fake = fakeApi([echo]);
 
@@ -170,9 +197,14 @@ test("store() values last across scripts; failed scripts keep their output and c
 });
 
 test("with Lancet Guard asking, each nested call waits for its own answer, even in parallel", async () => {
-    const approvals = new Approvals(() => undefined);
+    const approvals = new Approvals(
+        () => "alex",
+        (_id, by) => by === "alex",
+    );
     const guardHost = {
         approvals,
+        requesterOf: () => "alex",
+        canSteer: (_id: unknown, by: string) => by === "alex",
         guard: {
             judge: async (_tool: string, args: { command: string }) => ({
                 subject: args.command,

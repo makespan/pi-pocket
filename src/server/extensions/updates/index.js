@@ -35,31 +35,14 @@ const INSTALLED = {
     npx: "run with npx",
 };
 
-/** "5 minutes ago", "3 hours ago", "2 days ago". */
-function ago(at) {
-    const minutes = Math.max(0, Math.round((Date.now() - at) / 60_000));
-
-    if (minutes < 1) {
-        return "just now";
-    }
-
-    if (minutes < 60) {
-        return `${minutes} minute${minutes === 1 ? "" : "s"} ago`;
-    }
-
-    const hours = Math.round(minutes / 60);
-
-    if (hours < 48) {
-        return `${hours} hour${hours === 1 ? "" : "s"} ago`;
-    }
-
-    return `${Math.round(hours / 24)} days ago`;
-}
-
 const isBeta = (version) => typeof version === "string" && version.includes("-");
 
 const named = (release) =>
     release.beta || isBeta(release.version) ? `${release.version} (beta)` : release.version;
+
+/** `pocket.formatAgo`, or the plain date in a tab opened before it (0.32.0), until that tab reloads. */
+const agoOf = (pocket, at) =>
+    typeof pocket.formatAgo === "function" ? pocket.formatAgo(at) : new Date(at).toLocaleString();
 
 export default function setup(pocket) {
     const { html, useEffect, useState } = pocket;
@@ -320,7 +303,7 @@ export default function setup(pocket) {
                                             ? "No release found."
                                             : "Not checked since the server started."
                               }
-                              ${current.checkedAt ? ` Last look ${ago(current.checkedAt)}.` : ""}
+                              ${current.checkedAt ? ` Last look ${agoOf(pocket, current.checkedAt)}.` : ""}
                           </div>`
                 }
                 ${current.error && html`<div class="error-box">${current.error}</div>`}
@@ -332,15 +315,14 @@ export default function setup(pocket) {
             ${
                 current.last &&
                 html`<div class=${`updates-card ${current.last.ok ? "" : "updates-warn"}`}>
-                    <div class="updates-label">Last update · ${ago(current.last.at)}</div>
+                    <div class="updates-label">Last update · ${agoOf(pocket, current.last.at)}</div>
                     <div>${current.last.message}</div>
                     ${
                         !current.last.ok &&
                         current.available &&
                         current.last.toVersion === latest.version &&
                         html`<div class="muted small">
-                            Pi Pocket does not try this version again by itself. The button below
-                            does.
+                            Auto-update will skip this version; use the button below to retry.
                         </div>`
                     }
                 </div>`
@@ -372,7 +354,7 @@ export default function setup(pocket) {
                         latest.publishedAt &&
                         !Number.isNaN(Date.parse(latest.publishedAt)) &&
                         html`<div class="muted small">
-                            Released ${ago(Date.parse(latest.publishedAt))}
+                            Released ${agoOf(pocket, Date.parse(latest.publishedAt))}
                         </div>`
                     }
                     ${
@@ -437,10 +419,9 @@ export default function setup(pocket) {
                     }
                 </div>`
             }
-            ${!current.available && error && html`<div class="error-box">${error}</div>`}
+            ${!current.available && error && html`<div class="error-box">${error.text}</div>`}
             <p class="muted small">
-                To look for new versions, install them by themselves, or turn Beta updates on or
-                off, open Menu → Extensions → Installed → Pi Pocket updates.
+                Auto-update and beta settings are in Menu → Extensions → Pi Pocket updates.
             </p>
         </div>`;
     }

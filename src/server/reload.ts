@@ -51,6 +51,7 @@ const ORDER = [
     "agent-teams.ts",
     "schedules.ts",
     "background.ts",
+    "antigravity.ts",
     "goals.ts",
     "plan.ts",
     "anthropic-subscription.ts",
@@ -60,13 +61,21 @@ const ORDER = [
     "pip.ts",
     "triggers.ts",
     "pocket-relay.ts",
+    "relay-triage.ts",
+    "run-outcomes.ts",
+    "classifier-hub.ts",
     "gallery.ts",
+    "session-cleanup.ts",
     "session-tags.ts",
     "ask.ts",
     "ask-someone.ts",
+    "surfaces.ts",
     "updates.ts",
     "design.ts",
     "tool-search.ts",
+    "gondolin.ts",
+    "hush.ts",
+    "pippen-voice.ts",
 ];
 
 /** The built-in modules' names (their files' without `.ts`): a drop-in with one of them is never loaded. */
@@ -75,7 +84,7 @@ export const BUILT_IN_MODULES: ReadonlySet<string> = new Set(
 );
 /** Modules the app cannot work without: always on. */
 const REQUIRED = new Set(["prompt.ts"]);
-/** Built-in modules that stay off until the owner turns them on. Drop-ins all do. */
+/** Fallback for profiles with no saved choice. ConfigStore seeds new-profile defaults; drop-ins stay off. */
 const OFF_BY_DEFAULT = new Set([
     "guard.ts",
     "agent-teams.ts",
@@ -83,6 +92,12 @@ const OFF_BY_DEFAULT = new Set([
     "session-tags.ts",
     "ask-someone.ts",
     "pocket-relay.ts",
+    "relay-triage.ts",
+    "run-outcomes.ts",
+    "gondolin.ts",
+    "hush.ts",
+    "pippen-voice.ts",
+    "antigravity.ts",
 ]);
 const TITLES: Record<string, string> = {
     "prompt.ts": "System prompt",
@@ -93,6 +108,7 @@ const TITLES: Record<string, string> = {
     "agent-teams.ts": "Agent Teams",
     "schedules.ts": "Scheduled messages",
     "background.ts": "Background tasks",
+    "antigravity.ts": "Antigravity",
     "goals.ts": "Done when",
     "plan.ts": "Plan mode",
     "anthropic-subscription.ts": "Claude subscription billing",
@@ -102,13 +118,21 @@ const TITLES: Record<string, string> = {
     "pip.ts": "PiP",
     "triggers.ts": "Triggers",
     "pocket-relay.ts": "Relay",
+    "relay-triage.ts": "Relay triage",
+    "run-outcomes.ts": "Run outcomes",
+    "classifier-hub.ts": "Classifier Hub",
     "gallery.ts": "Extension gallery",
     "session-tags.ts": "Session tags",
+    "session-cleanup.ts": "Session cleanup",
     "ask.ts": "Ask",
     "ask-someone.ts": "Ask someone",
+    "surfaces.ts": "Surfaces",
     "updates.ts": "Pi Pocket updates",
     "design.ts": "Design",
     "tool-search.ts": "Tool search",
+    "gondolin.ts": "Gondolin sandboxes",
+    "hush.ts": "Hush",
+    "pippen-voice.ts": "Pippen voice",
 };
 
 /**
@@ -132,6 +156,7 @@ export const BUILT_IN_TOOLS: ReadonlySet<string> = new Set([
     "team",
     "schedule",
     "background",
+    "antigravity",
     "codemode",
     "tool_search",
     "memory",
@@ -149,6 +174,7 @@ export const BUILT_IN_TOOLS: ReadonlySet<string> = new Set([
     "session_watch_pr",
     "ask",
     "ask_someone",
+    "ui",
     "design_preview",
     "design_export",
     "design_system",
@@ -168,6 +194,8 @@ export interface ExtensionInfo {
     summary: string;
     enabled: boolean;
     required: boolean;
+    /** Its extensions also go to PiP's conversation: the module says so (`export const pip = true`). */
+    pip?: boolean;
     /**
      * What the module installed: each extension's tools (and which of them say they only read), the hooks' handlers,
      * prompt sections, and the tools and sections it wraps (`tool bash`).
@@ -212,21 +240,29 @@ function moduleFiles(directory: string): string[] {
 }
 
 /**
- * Make the drop-in folder, with a `node_modules` link to Pi Pocket's own packages. Drop-ins then import
- * `@earendil-works/pi-durable` and the rest as built-in modules do, and get the very modules the server runs. A
- * `node_modules` folder the owner made there stays as it is; a link to another place is replaced. Where npm split Pi
- * Pocket's packages between folders (a local install beside other versions of them), `packageModules` says where each
- * is, and the link leads to a hidden folder with a link to each one instead.
+ * Make the drop-in folder, with a `node_modules` link to Pi Pocket's own packages for editors; drop-ins import them
+ * without it too. A `node_modules` folder the owner made stays; a link to another place is replaced. Where npm split
+ * the packages between folders, the link leads to a hidden folder with a link to each. A link the system refuses is
+ * left out: the first such error comes back, for one line in the log.
  */
 export function prepareDropInFolder(
     directory: string,
     appModules: string,
     packageModules: Readonly<Record<string, string>> = {},
-): void {
+): unknown {
     mkdirSync(directory, { recursive: true });
     // A junction on Windows: no administrator rights needed.
     const type = process.platform === "win32" ? "junction" : "dir";
     let target = appModules;
+    let failure: unknown;
+
+    const link = (path: string, to: string) => {
+        try {
+            keepLink(path, to, type);
+        } catch (error) {
+            failure ??= error;
+        }
+    };
 
     // All in one folder, as in a checkout and most installs: one link to it, as before.
     if (Object.values(packageModules).some((modules) => modules !== appModules)) {
@@ -234,16 +270,16 @@ export function prepareDropInFolder(
         mkdirSync(target, { recursive: true });
 
         for (const [name, modules] of Object.entries(packageModules)) {
-            const link = join(target, name);
-
             if (existsSync(join(modules, name))) {
-                mkdirSync(dirname(link), { recursive: true });
-                keepLink(link, join(modules, name), type);
+                mkdirSync(dirname(join(target, name)), { recursive: true });
+                link(join(target, name), join(modules, name));
             }
         }
     }
 
-    keepLink(join(directory, "node_modules"), target, type);
+    link(join(directory, "node_modules"), target);
+
+    return failure;
 }
 
 /** The first line of a copy of the types that Pi Pocket made where it cannot link: it refreshes only such a copy. */
@@ -254,8 +290,8 @@ const TYPES_COPY =
  * Link `_pocket.d.ts` in the drop-in folder to Pi Pocket's public types (`types/pocket.d.ts`), so a drop-in imports them
  * from beside it on any machine. Its leading `_` keeps it from loading as a module. A link that leads to a file that can
  * be read stays as it is, wherever it leads (the owner's own checkout, say); a link to nowhere is made again. A file the
- * owner made stays as it is. Where links cannot be made (Windows, or a file system that refuses them with `EPERM`), it
- * is a copy instead, refreshed when the types change.
+ * owner made stays as it is. Where links cannot be made (Windows, or a system that refuses them), it is a copy
+ * instead, refreshed when the types change.
  */
 export function linkTypes(directory: string, types: string): void {
     const link = join(directory, "_pocket.d.ts");
@@ -292,10 +328,8 @@ export function linkTypes(directory: string, types: string): void {
             symlinkSync(types, link, "file");
 
             return;
-        } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "EPERM") {
-                throw error;
-            }
+        } catch {
+            // Refused (`EPERM`, `EACCES`, a policy): a copy instead, below.
         }
     }
 
@@ -367,6 +401,9 @@ export class ExtensionLoader {
     readonly #stamps = new Map<string, string | undefined>();
     /** How to end each load still waiting for its module: the server stopping ends them. */
     readonly #waiting = new Set<() => void>();
+    /** The files whose installed extensions also go to PiP (`export const pip = true`). */
+    readonly #pip = new Set<string>();
+    readonly #pipChanged: () => void;
     #closed = false;
 
     /**
@@ -385,6 +422,8 @@ export class ExtensionLoader {
             notify?: (level: "info" | "warning" | "error", message: string) => void;
             /** How long a load may take; tests make it short. */
             loadLimitMs?: number;
+            /** Called after a module whose extensions go to PiP installs, goes, or stops sending them there. */
+            pipChanged?: () => void;
         } = {},
     ) {
         this.#registry = registry;
@@ -395,6 +434,7 @@ export class ExtensionLoader {
         this.#webs = options.webs ?? new ExtensionWebs();
         this.#notify = options.notify ?? ((level, message) => host.notice(level, message));
         this.#loadLimitMs = options.loadLimitMs ?? LOAD_LIMIT_MS;
+        this.#pipChanged = options.pipChanged ?? (() => {});
         this.#stopDocumentImports =
             this.#dropIn === undefined
                 ? () => {}
@@ -541,6 +581,10 @@ export class ExtensionLoader {
         this.#installed.delete(file);
         this.#errors.delete(file);
         this.#stamps.delete(file);
+
+        if (this.#pip.delete(file)) {
+            this.#pipChanged();
+        }
     }
 
     /**
@@ -601,6 +645,7 @@ export class ExtensionLoader {
                 summary: summary(join(module.directory, file)),
                 enabled: this.#isOn(module),
                 required: REQUIRED.has(file),
+                ...(this.#pip.has(file) ? { pip: true } : {}),
                 extensions: (this.#installed.get(file) ?? []).map(declared),
                 ...(web === undefined ? {} : { web }),
                 ...(error === undefined ? {} : { error }),
@@ -610,6 +655,16 @@ export class ExtensionLoader {
 
     extensionNames(): string[] {
         return [...this.#installed.values()].flat().map((extension) => extension.name);
+    }
+
+    /**
+     * The extensions that also go to PiP, as their modules say, in the order the modules installed. From what is
+     * installed, not from the folders: a file an editor removes for a moment while it saves keeps its place.
+     */
+    pipExtensions(): string[] {
+        return [...this.#installed].flatMap(([file, extensions]) =>
+            this.#pip.has(file) ? extensions.map((extension) => extension.name) : [],
+        );
     }
 
     async #load(file: string, cacheBust: boolean, until?: number): Promise<Extension[]> {
@@ -688,6 +743,12 @@ export class ExtensionLoader {
             );
         }
 
+        const pip: unknown = loaded.pip;
+
+        if (pip !== undefined && typeof pip !== "boolean") {
+            throw new Error("the module's `pip` export must be true or false");
+        }
+
         // What it adds to the app counts only once it installed; a version that fails leaves the one before in place,
         // and what it set up (its cleanups) goes. The new version starts before the old one's cleanups run.
         const { part, web } = this.#webs.stage(file, module.directory, titleOf(file));
@@ -733,6 +794,17 @@ export class ExtensionLoader {
                 this.#checkNames(file, extensions);
             }
 
+            // PiP's runs end in the commit that settles their inputs, which assistant mode's `seenAt` needs (`pip.ts`).
+            const late = extensions.find((extension) =>
+                (extension.hooks ?? []).some((each) => "afterRun" in each.handlers),
+            );
+
+            if (pip === true && late !== undefined) {
+                throw new Error(
+                    `the module sends its extensions to PiP, but ${late.name} has an afterRun hook, which PiP's runs cannot have`,
+                );
+            }
+
             // A new array, so that one the module froze or keeps is not changed.
             const installed =
                 module.source === "drop-in" ? extensions.map(keepsContent) : extensions;
@@ -746,6 +818,15 @@ export class ExtensionLoader {
                 installed.flatMap((extension) => declared(extension).tools),
             );
             committed = true;
+
+            // PiP's list changes when this version sends its extensions there, or the one before did.
+            if (this.#pip.delete(file) || pip === true) {
+                if (pip === true) {
+                    this.#pip.add(file);
+                }
+
+                this.#pipChanged();
+            }
 
             return installed;
         } finally {
@@ -937,21 +1018,34 @@ export class ExtensionLoader {
                 continue;
             }
 
-            try {
-                this.#watchers.push(
-                    watch(
-                        directory,
-                        (_event, name) =>
-                            name !== null && this.#changed(basename(name.toString()), directory),
-                    ),
-                );
-            } catch (error) {
+            const warn = (error: unknown) =>
                 this.#notify(
                     "warning",
                     `Extensions in ${directory} are not reloaded when edited: ${describe(error)}`,
                 );
+
+            try {
+                const watcher = watch(
+                    directory,
+                    (_event, name) =>
+                        name !== null && this.#changed(basename(name.toString()), directory),
+                );
+
+                watcher.on("error", warn);
+                this.#watchers.push(watcher);
+            } catch (error) {
+                warn(error);
             }
         }
+    }
+
+    /** Release directory handles without unloading the extensions. */
+    stopWatching(): void {
+        for (const watcher of this.#watchers) {
+            watcher.close();
+        }
+
+        this.#watchers.length = 0;
     }
 
     #changed(file: string, directory: string): void {
@@ -1052,9 +1146,7 @@ export class ExtensionLoader {
             stop();
         }
 
-        for (const watcher of this.#watchers) {
-            watcher.close();
-        }
+        this.stopWatching();
 
         for (const timer of this.#timers.values()) {
             clearTimeout(timer);
@@ -1183,7 +1275,11 @@ function stampOf(path: string): string | undefined {
  * Calls `onChange` shortly after a file or folder under `directory` is added, removed, or written: not after an event
  * that leaves it as it was (`stampOf`).
  */
-export function watchTree(directory: string, onChange: (file: string) => void): () => void {
+export function watchTree(
+    directory: string,
+    onChange: (file: string) => void,
+    warn: (message: string) => void = console.warn,
+): () => void {
     const stamps = new Map<string, string>();
 
     const keep = (name: string, stamp: string | undefined) =>
@@ -1223,6 +1319,10 @@ export function watchTree(directory: string, onChange: (file: string) => void): 
         clearTimeout(timer);
         timer = setTimeout(settle, 200);
     });
+
+    watcher.on("error", (error) =>
+        warn(`Changes under ${directory} will not reload: ${describe(error)}`),
+    );
 
     return () => {
         clearTimeout(timer);

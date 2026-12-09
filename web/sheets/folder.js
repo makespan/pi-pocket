@@ -19,6 +19,7 @@ import {
 } from "../store.js";
 import { sessionStarted } from "../extension-ui.js";
 import { APPLE, html, Icon, Sheet, shortPath } from "../ui.js";
+import { crumbsOf, joined, nameOf, notThere, typedPath } from "./paths.js";
 import { piSessionsAvailable } from "./pi-sessions.js";
 
 /** Whether hidden folders show: kept for the next time the picker opens. */
@@ -28,37 +29,6 @@ const ALWAYS_DEFAULT_KEY = "pocket.folderAlwaysDefault";
 /** Touch screens go into a folder on a tap; a mouse selects on a click and goes in on a double click. */
 const touch = matchMedia("(pointer: coarse)").matches;
 
-/** A folder's path with a name added: `/a` and `b` make `/a/b`, `/` and `b` make `/b`. */
-const joined = (folder, name) => `${folder.replace(/\/+$/, "")}/${name.replace(/^\/+/, "")}`;
-
-/** Whether a failure says a folder is not there yet, and so could be made: only a whole path, as the server makes no other. */
-const notThere = (error, target) =>
-    error.status === 404 && /isn't there/.test(error.message) && /^\s*[~/]/.test(target);
-
-/** A folder's name: the last part of its path, or ~ for home and / for the root. */
-function nameOf(path, home) {
-    if (path === home) {
-        return "~";
-    }
-
-    return path.replace(/\/+$/, "").split("/").pop() || "/";
-}
-
-/** The path as steps to click back up to: ~ or /, then each folder under it. */
-function crumbsOf(path, home) {
-    const underHome = Boolean(home) && (path === home || path.startsWith(`${home}/`));
-    const start = underHome ? home : "";
-    const crumbs = [{ name: underHome ? "~" : "/", path: underHome ? home : "/" }];
-    let at = start;
-
-    for (const part of path.slice(start.length).split("/").filter(Boolean)) {
-        at = `${at}/${part}`;
-        crumbs.push({ name: part, path: at });
-    }
-
-    return crumbs;
-}
-
 /** Recent folders' labels: each one's name, with its parent's where two have the same name. */
 export function recentLabels(paths, home) {
     const names = paths.map((path) => nameOf(path, home));
@@ -66,7 +36,7 @@ export function recentLabels(paths, home) {
     return paths.map((path, index) =>
         names.indexOf(names[index]) === names.lastIndexOf(names[index])
             ? names[index]
-            : shortPath(path, home).split("/").slice(-2).join("/"),
+            : shortPath(path, home).replace(/\\/g, "/").split("/").slice(-2).join("/"),
     );
 }
 
@@ -347,16 +317,15 @@ export function CwdSheet({ mode, fromList = false }) {
         }
     };
 
-    const toggleAlwaysDefault = (event) => {
-        event.stopPropagation();
+    const toggleAlwaysDefault = () => {
         const next = !alwaysDefault;
 
         localStorage.setItem(ALWAYS_DEFAULT_KEY, next ? "1" : "0");
         setAlwaysDefault(next);
     };
 
-    /** A path typed: whole, or from the folder you are in. */
-    const goTo = (text) => load(/^[~/]/.test(text) ? text : joined(folder, text));
+    /** A path typed: whole (root, home, drive, or share), or a name in the folder you are in. */
+    const goTo = (text) => load(typedPath(text, folder));
 
     // The list's keys, as a file dialog's: arrows select, Enter goes into the selected folder (or opens the one you are
     // in), Ctrl+Enter opens, Backspace goes up, letters jump to a folder, and / or ~ starts a path.
@@ -425,6 +394,7 @@ export function CwdSheet({ mode, fromList = false }) {
     const recent = (listing?.recent ?? []).filter((path) => !favorites.includes(path));
     const favoriteLabels = recentLabels(favorites, home);
     const labels = recentLabels(recent, home);
+    const drives = listing?.drives ?? [];
     const places = [
         ...(server?.defaultCwd && server.defaultCwd !== home && server.defaultCwd !== "/"
             ? [
@@ -437,34 +407,47 @@ export function CwdSheet({ mode, fromList = false }) {
               ]
             : []),
         ...(home ? [{ path: home, name: "Home", icon: "home" }] : []),
-        { path: "/", name: "Computer", icon: "monitor" },
+        ...(drives.length > 0
+            ? drives.map((drive) => ({
+                  path: drive,
+                  name: drive.replace(/[\\/]+$/, ""),
+                  icon: "monitor",
+              }))
+            : [{ path: "/", name: "Computer", icon: "monitor" }]),
     ];
 
-    const place = (path, name, icon, key = null, pin = false) => html`<button
-        key=${path}
-        type="button"
-        class=${`fp-place ${path === folder ? "on" : ""}`}
-        title=${shortPath(path, home)}
-        aria-current=${path === folder ? "location" : undefined}
-        onClick=${() => load(path)}
-    >
-        <${Icon} name=${icon} size=${15} />
-        <span>${name}</span>
-        ${
-            pin &&
-            html`<span
-                role="button"
-                tabindex="-1"
+    const place = (path, name, icon, key = null, pin = false) => {
+        const button = html`<button
+            key=${pin ? undefined : path}
+            type="button"
+            class=${`fp-place ${path === folder ? "on" : ""}`}
+            title=${shortPath(path, home)}
+            aria-current=${path === folder ? "location" : undefined}
+            onClick=${() => load(path)}
+        >
+            <${Icon} name=${icon} size=${15} />
+            <span>${name}</span>
+            ${key && html`<span class="fp-key">${key}</span>`}
+        </button>`;
+
+        if (!pin) {
+            return button;
+        }
+
+        return html`<div key=${path} class="fp-place-row">
+            ${button}
+            <button
+                type="button"
                 class=${`fp-pin ${alwaysDefault ? "on" : ""}`}
+                aria-pressed=${alwaysDefault ? "true" : "false"}
                 title=${alwaysDefault ? "Always open new sessions here" : "Open new sessions here by default"}
                 aria-label=${alwaysDefault ? "Always open new sessions here" : "Open new sessions here by default"}
                 onClick=${toggleAlwaysDefault}
             >
                 <${Icon} name="pin" size=${13} />
-            </span>`
-        }
-        ${key && html`<span class="fp-key">${key}</span>`}
-    </button>`;
+            </button>
+        </div>`;
+    };
 
     return html`<${Sheet}
         title=${changing ? "Move this session: pick a folder" : "New session: pick a folder"}
@@ -488,7 +471,7 @@ export function CwdSheet({ mode, fromList = false }) {
                     ? html`<${LineInput}
                           class="fp-path-input"
                           value=${editing}
-                          placeholder="A path: ~/code or /srv"
+                          placeholder="A path: ~/code, /srv or D:"
                           label="Go to a path"
                           onSubmit=${goTo}
                           onCancel=${() => {

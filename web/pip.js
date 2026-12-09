@@ -10,7 +10,9 @@ import {
 // while PiP works, or has something new. The panel watches PiP's conversation through a view of its own (`pipview`
 // events), so the session behind it stays as it was.
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { OUTCOME_NOTE, pipReport } from "./agent-messages.js";
 import { followUpText } from "./artifact-bridge.js";
+import { useTouchHoldToTalk } from "./assistant-hold.js";
 import { useBack } from "./back.js";
 import { boxKey, keyBox } from "./box-keys.js";
 import { useDragToClose } from "./gestures.js";
@@ -21,6 +23,7 @@ import { usePipResize } from "./pip-window.js";
 import {
     api,
     attempt,
+    closeSheet,
     giveBackQuote,
     isRow,
     navigate,
@@ -121,8 +124,7 @@ function post(text) {
 
 const SCHEDULED = "[scheduled] ";
 
-const INTRO =
-    "I keep an eye on your sessions and repositories: ask what’s going on, start new work, have me check back later, or watch a repository and act when something happens.";
+const INTRO = "Ask about your sessions, start work, schedule check-ins, or watch repositories.";
 
 /** Things to ask PiP on its first open: sent at once, or (ending in "…") put in the box to finish. */
 const SUGGESTIONS = [
@@ -144,7 +146,7 @@ let opening = null;
 /** PiP's box is to take the focus as it shows, also on a phone (`focusComposer`). */
 let focusWanted = false;
 
-/** Tell the server whether this tab's panel shows: while it does, the server sends PiP's conversation. */
+/** Tell the server whether this tab wants PiP's conversation stream (`pipview` events), which its panel shows. */
 function tellServer(on) {
     const connection = store.state.streamId;
 
@@ -163,7 +165,20 @@ function tellServer(on) {
         },
         (error) => {
             if (on) {
-                closePip();
+                if (opening === asked) {
+                    opening = null;
+                }
+
+                // The server did not take it: nothing to take back. The panel closes, so nothing asks again in a loop;
+                // an open later asks once more.
+                if (toldConnection === connection) {
+                    toldConnection = null;
+                }
+
+                if (store.state.pipOpen) {
+                    closePip();
+                }
+
                 notify("error", error.message ?? String(error));
             }
 
@@ -179,7 +194,7 @@ function tellServer(on) {
 }
 
 /** Where PiP opens, as Appearance says: `"floating"` (the corner, or a phone's sheet), or `"board"`. */
-export const pipPlace = () => (prefs()?.pip === "board" ? "board" : "floating");
+const pipPlace = () => (prefs()?.pip === "board" ? "board" : "floating");
 
 /**
  * PiP open as a board: its conversation is the route (`showsPip`), in the session's place, with nothing (Running now, an
@@ -223,7 +238,7 @@ store.subscribe((state) => {
 
     if (board && state.pip?.endedAt !== undefined) {
         // Its conversation in view counts as seen, as the panel does.
-        markSeen();
+        markPipSeen();
     }
 
     const now = pipPlace();
@@ -275,12 +290,17 @@ navigator.serviceWorker?.addEventListener("message", (event) => {
     }
 });
 
-/** PiP's answers seen up to now: what the panel last showed, by the server's clock. */
-function markSeen() {
-    const ended = store.state.pip?.endedAt;
+/** PiP's answers seen up to `at` (an assistant mode turn's end), or up to now: by the server's clock. */
+export function markPipSeen(at) {
+    const ended = typeof at === "number" ? at : store.state.pip?.endedAt;
 
     if (ended !== undefined && ended > Number(localStorage.getItem(SEEN_KEY) ?? 0)) {
         localStorage.setItem(SEEN_KEY, String(ended));
+        queueMicrotask(() => {
+            if (store.state.pipSeen !== ended) {
+                store.set({ pipSeen: ended });
+            }
+        });
     }
 }
 
@@ -333,7 +353,7 @@ async function pipConversation() {
         id = (await tellServer(true))?.id;
 
         // Asked only for the id: no panel shows, so the server sends no view of it.
-        if (!store.state.pipOpen) {
+        if (!store.state.pipOpen && toldConnection !== null) {
             tellServer(false);
         }
     }
@@ -436,9 +456,12 @@ export function closePip() {
     }
 
     sessionStorage.removeItem(OPEN_KEY);
-    markSeen();
+    markPipSeen();
     store.set({ pipOpen: false });
-    tellServer(false);
+
+    if (toldConnection !== null) {
+        tellServer(false);
+    }
 }
 
 export const togglePip = () => (pipShown() ? closePip() : openPip());
@@ -509,6 +532,42 @@ export async function askPipFrom(source, text, send) {
     }
 
     return { ok: true, sent: await askPip(words) };
+}
+
+/** Put `text` in PiP's box without opening PiP (after what is already there), so failed sends are not lost. */
+export function savePipDraft(text) {
+    const trimmed = String(text ?? "").trim();
+
+    if (trimmed === "") {
+        return;
+    }
+
+    composerDraft.syncText();
+    const existing = composerDraft.state.text.trim();
+
+    if (existing === trimmed || existing.endsWith(`\n\n${trimmed}`)) {
+        return;
+    }
+
+    composerDraft.changeText(existing ? `${existing}\n\n${trimmed}` : trimmed);
+}
+
+/** Remove `text` previously saved by `savePipDraft` if it is still untouched in PiP's box. */
+export function clearSavedPipDraft(text) {
+    const trimmed = String(text ?? "").trim();
+
+    if (trimmed === "") {
+        return;
+    }
+
+    composerDraft.syncText();
+    const existing = composerDraft.state.text.trim();
+
+    if (existing === trimmed) {
+        composerDraft.changeText("");
+    } else if (existing.endsWith(`\n\n${trimmed}`)) {
+        composerDraft.changeText(existing.slice(0, -(trimmed.length + 2)));
+    }
 }
 
 /** Send PiP a message; false when it did not go (a notice says why). PiP made just now is waited for. */
@@ -597,13 +656,29 @@ function focusComposer() {
 }
 
 /** A message in PiP's conversation without the "[from: Name]" a server with several people puts first. */
-const written = (text) => text.replace(/^\[from: [^\]\n]{1,60}\] /, "");
+const writtenPipText = (text) => text.replace(/^\[from: [^\]\n]{1,60}\] /, "");
+
+/** Whether an entry in PiP's conversation is a person's own message (not a report, schedule, webhook, or watch). */
+function isPipPersonMessage(entry) {
+    if (entry?.kind !== "user") {
+        return false;
+    }
+
+    const body = writtenPipText(entry.text ?? "");
+
+    return (
+        !body.startsWith(REPORT) &&
+        !body.startsWith(SCHEDULED) &&
+        !WEBHOOK.test(body) &&
+        !REPO_WATCH.test(body)
+    );
+}
 
 /**
  * PiP's words with bare session addresses (`/s/12`, as reports and tool results write them) made links named after
  * their sessions, to this mount's address of each (`appUrl`). Links already written stay as they are.
  */
-function linkSessions(text) {
+export function linkPipSessions(text) {
     // What sessions said comes fenced for PiP (`pip.ts`); people read it as it is.
     text = text.replace(/\n?<\/?session-output>\n?/g, "\n");
     // `“Title” (/s/12)`, as reports name a session: one link.
@@ -625,7 +700,7 @@ function linkSessions(text) {
  * The session a link in PiP's words opens: `/s/12` as PiP writes it (an app route, whatever the mount), or an address
  * of this app.
  */
-function sessionOf(anchor) {
+export function pipSessionOf(anchor) {
     const href = anchor.getAttribute("href") ?? "";
     const route = /^\/s\/(\d+)\/?$/.exec(href);
 
@@ -646,7 +721,7 @@ function sessionOf(anchor) {
 // ─── The panel ──────────────────────────────────────────────────────────────
 
 /** A report from a session PiP follows, or a webhook's post (with what came as `data`): folded until opened. */
-function Report({ text, label = "Report", data = null, conversationId }) {
+function Report({ text, label = "Report", data = null, outcome, conversationId }) {
     const [open, setOpen] = useState(false);
 
     return html`<div class=${`pip-report ${open ? "open" : ""}`}>
@@ -661,11 +736,18 @@ function Report({ text, label = "Report", data = null, conversationId }) {
             <${Icon} name="down" size=${13} class="pip-report-fold" />
         </button>
         <${Markdown}
-            text=${linkSessions(text)}
+            text=${linkPipSessions(text)}
             class="pip-report-text"
             conversationId=${conversationId}
         />
         ${data !== null && html`<pre class="pip-report-data">${data}</pre>`}
+        ${
+            outcome &&
+            html`<div class="pip-report-outcome">
+                <b data-outcome=${outcome.key}>Outcome: ${outcome.label}</b>
+                ${OUTCOME_NOTE}
+            </div>`
+        }
     </div>`;
 }
 
@@ -706,11 +788,14 @@ function Item({ item, last, busy, conversationId }) {
         if (entry.kind === "user") {
             // Reports, posts, and scheduled messages whole: what came from outside may hold anything, an attachment
             // heading too, and is read only as the plain data it is.
-            const body = written(entry.text);
+            const body = writtenPipText(entry.text);
 
             if (body.startsWith(REPORT)) {
+                const report = pipReport(body.slice(REPORT.length));
+
                 return html`<${Report}
-                    text=${body.slice(REPORT.length)}
+                    text=${report.text}
+                    outcome=${report.outcome}
                     conversationId=${conversationId}
                 />`;
             }
@@ -832,7 +917,7 @@ function Item({ item, last, busy, conversationId }) {
             ${
                 text.trim() !== "" &&
                 html`<${Markdown}
-                    text=${linkSessions(text)}
+                    text=${linkPipSessions(text)}
                     cache=${!growing}
                     conversationId=${conversationId}
                 />`
@@ -924,8 +1009,9 @@ function Composer({ id, busy, board = false }) {
         }
     };
 
-    // PiP's box takes Alt+V while it shows, over the session's.
-    const dictation = useDictation(ref, change, { top: true });
+    // PiP's box takes Alt+V while it shows, over the session's. As the board, it is the box of PiP's conversation open in
+    // the app's place, which a module can open to dictate (`pocket.openConversation`).
+    const dictation = useDictation(ref, change, { top: true, conversation: board ? id : null });
 
     useLayoutEffect(fit, [text]);
     // A phone's keyboard would cover the panel as it opens: there, the box waits for a tap, unless one asked for the
@@ -1243,6 +1329,18 @@ export function PipBoardBox({ children }) {
     </footer>`;
 }
 
+/** Open PiP's full conversation over the current route, so closing it returns to the session behind it. */
+function openFullView(id) {
+    if (id === undefined) {
+        return;
+    }
+
+    const from = store.state.conversationId;
+
+    closePip();
+    navigate(id, { over: from !== null ? { id: from } : undefined });
+}
+
 function PipPanel({ leaving, scrim }) {
     const { pip, pipView: view, me } = store.state;
     const ref = useRef(null);
@@ -1290,7 +1388,7 @@ function PipPanel({ leaving, scrim }) {
         };
     }, []);
     // What shows now counts as seen.
-    useEffect(markSeen, [pip?.endedAt]);
+    useEffect(markPipSeen, [pip?.endedAt]);
     // Stay at the newest words while they come, unless someone scrolled up to read.
     useLayoutEffect(() => {
         const box = body.current;
@@ -1302,7 +1400,7 @@ function PipPanel({ leaving, scrim }) {
 
     const openLink = (event) => {
         const anchor = event.target.closest?.("a[href]");
-        const session = anchor ? sessionOf(anchor) : null;
+        const session = anchor ? pipSessionOf(anchor) : null;
 
         if (session === null) {
             return;
@@ -1359,7 +1457,7 @@ function PipPanel({ leaving, scrim }) {
             <button
                 class="icon-button"
                 aria-label="Compact"
-                title="Compact: PiP keeps a summary of older messages, and reads less each time"
+                title="Compact older messages"
                 disabled=${!ready || busy || compacting || rows.length === 0}
                 onClick=${() => compactPip(id)}
             >
@@ -1375,6 +1473,15 @@ function PipPanel({ leaving, scrim }) {
                     attempt(() => api(`c/${id}/reset`, {}))}
             >
                 <${Icon} name="reload" size=${18} />
+            </button>
+            <button
+                class="icon-button"
+                aria-label="Open full view"
+                title="Open full view"
+                disabled=${!ready}
+                onClick=${() => openFullView(id)}
+            >
+                <${Icon} name="fit" size=${18} />
             </button>
             <button class="icon-button" aria-label="Close PiP" title="Close (Esc)" onClick=${closePip}>
                 <${Icon} name="close" size=${18} />
@@ -1430,10 +1537,7 @@ function PipPanel({ leaving, scrim }) {
                 <button
                     type="button"
                     class="button small"
-                    onClick=${() => {
-                        closePip();
-                        navigate(id);
-                    }}
+                    onClick=${() => openFullView(id)}
                 >
                     Review
                 </button>
@@ -1516,6 +1620,7 @@ function PipBubble() {
         150,
     );
     const rise = useComposerRise(kept !== null);
+    const hold = useTouchHoldToTalk();
 
     if (kept === null) {
         return null;
@@ -1526,6 +1631,7 @@ function PipBubble() {
         style=${rise === null ? undefined : `--composer-rise: ${rise}px`}
         aria-label=${kept === "busy" ? "PiP is working: open PiP" : "PiP has something new: open PiP"}
         title="PiP (Alt+A)"
+        onPointerDown=${hold.onPointerDown}
         onClick=${() => openPip()}
     >
         <${Icon} name="pip" size=${22} />
@@ -1566,6 +1672,8 @@ export function PipHost() {
 
 /** PiP in the rail: the way to it that is always there, marked while it works or has something new. */
 export function PipRailButton() {
+    const hold = useTouchHoldToTalk({ onBeforeStart: closeSheet });
+
     if (!pipAvailable()) {
         return null;
     }
@@ -1575,15 +1683,20 @@ export function PipRailButton() {
     const unread = pipUnread();
 
     return html`<button
-        class=${`rail-button rail-pip ${pip?.busy ? "lit" : ""} ${pipOpen ? "open" : ""}`}
+        class=${`list-item menu-row tool-row rail-button rail-pip ${pip?.busy ? "lit" : ""} ${pipOpen ? "open" : ""}`}
         data-part="rail-button"
         data-state=${railState(pipOpen, Boolean(pip?.busy))}
         title="PiP, your assistant (Alt+A)"
         aria-label=${["PiP", pip?.busy && "working", unread && "something new"].filter(Boolean).join(", ")}
         aria-pressed=${pipOpen}
-        onClick=${togglePip}
+        onPointerDown=${hold.onPointerDown}
+        onClick=${() => {
+            closeSheet();
+            togglePip();
+        }}
     >
         <${Icon} name="pip" size=${18} />
+        <span class="tool-label">PiP</span>
         ${unread && html`<span class="rail-news" aria-hidden="true"></span>`}
     </button>`;
 }

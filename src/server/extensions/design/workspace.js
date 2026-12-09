@@ -300,11 +300,11 @@ export function createWorkspace(env) {
         const [open, setOpen] = useState(null);
         const narrow = env.sizeClass(s) === "narrow";
         const devices = [
-            { value: "mobile", icon: DEVICES.mobile.icon, title: "Phone, 390 × 844" },
-            { value: "tablet", icon: DEVICES.tablet.icon, title: "Tablet, 820 × 1180" },
-            deck
-                ? { value: "slide", icon: "monitor", title: "Slide, 1280 × 720" }
-                : { value: "desktop", icon: DEVICES.desktop.icon, title: "Desktop, 1280 × 800" },
+            ...["mobile", "tablet", deck ? "slide" : "desktop"].map((value) => {
+                const { label, w, h, icon } = DEVICES[value];
+
+                return { value, icon, title: `${label}, ${w} × ${h}` };
+            }),
             ...(narrow ? [] : [{ value: "custom", icon: "fit", title: "Custom size" }]),
         ];
         const open_ = openOf(s.notes[design.id]?.comments ?? []).length;
@@ -485,8 +485,7 @@ export function createWorkspace(env) {
             <${Ico} name="design" size=${34} />
             <h3>No designs yet</h3>
             <p class="muted">
-                Ask Pi to design something: a prototype, a screen, a one-pager, or a slide deck. It
-                shows up here, where you can point at things, comment, tweak, and compare versions.
+                Ask Pi for a prototype, screen, page, or deck to preview, comment, and compare here.
             </p>
             ${
                 canEdit &&
