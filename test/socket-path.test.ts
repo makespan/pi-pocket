@@ -323,13 +323,12 @@ test(
         const socket = join(folder, "pocket.sock");
 
         staleSocket(socket);
-        const before = lstatSync(socket).ino;
+        await assert.rejects(overSocket(socket, "/api/me"), { code: "ECONNREFUSED" });
         // PI_POCKET_SOCKET is the same option as --socket.
         const started = start("stale", [], { PI_POCKET_SOCKET: socket }, true);
 
         try {
             assert.equal((await ready(started)).socket, socket);
-            assert.notEqual(lstatSync(socket).ino, before);
             assert.equal(lstatSync(socket).mode & 0o777, 0o660);
             assert.equal((await overSocket(socket, "/api/me")).status, 401);
             const second = start("stale-second", ["--socket", socket]);
