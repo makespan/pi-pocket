@@ -1,7 +1,8 @@
 // Background: what the session's commands print as they run, one task at a time.
 import { useEffect, useRef, useState } from "preact/hooks";
+import { agyViewer, isAgyTask, openAgyRun } from "../agy-links.js";
 import { api, attempt, canSteer, closeSheet, notify, store } from "../store.js";
-import { html, Icon, Loader, Sheet, Spinner } from "../ui.js";
+import { formatDuration, html, Icon, Loader, Sheet, Spinner } from "../ui.js";
 
 /** How often the sheet asks again what the session's tasks are, and what the open one printed. */
 const LIST_EVERY_MS = 3000;
@@ -13,13 +14,144 @@ const AT_END = 24;
 
 const isLive = (task) => task?.status === "running" || task?.status === "starting";
 
+/** Visual tone for a finished background task tab: ok, warn, or err. */
+function taskTone(task) {
+    if (isLive(task)) {
+        return "";
+    }
+
+    if (task.status === "exited") {
+        return task.code === 0 ? "ok" : "err";
+    }
+
+    if (task.status === "stopped") {
+        return "warn";
+    }
+
+    return "err";
+}
+
 /** How long a task ran, in words: while it runs, so far. */
 function took(task) {
-    const seconds = Math.max(0, Math.round(((task.endedAt ?? Date.now()) - task.startedAt) / 1000));
+    return formatDuration((task.endedAt ?? Date.now()) - task.startedAt);
+}
 
-    return seconds < 60
-        ? `${seconds}s`
-        : `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
+const stamp = (at) => new Date(at).toLocaleString();
+
+function JobAttempt({ item }) {
+    const observed = item.processObservedAt;
+    const process =
+        item.processFreshness === "unknown" || typeof item.processAlive !== "boolean"
+            ? "Process state unknown"
+            : `Last saw process ${item.processAlive ? "alive" : "absent"} at ${stamp(observed)}${item.processFreshness === "stale" ? " (stale observation)" : ""}`;
+    const output =
+        item.lastOutputAt == null
+            ? "No output observed"
+            : `Output last seen at ${stamp(item.lastOutputAt)}`;
+    const labels = {
+        timeout: "Timed out",
+        failure: "Failed",
+        lost: "Lost",
+        stopped: "Stopped",
+        exited: "Command exited",
+    };
+    const state =
+        labels[item.outcome] ?? (item.status === "starting" ? "Starting" : "No recorded end");
+
+    return html`<li>
+        <strong>${state}${item.code == null ? "" : ` · exit ${item.code}`}</strong>
+        <div>${item.worker === "self" ? "This session" : item.worker} · Job <code>${item.jobId}</code></div>
+        <div>Attempt ${item.attempt}: <code>${item.attemptId}</code>${item.resumedFrom ? ` (resumed from ${item.resumedFrom})` : ""}</div>
+        <div class="small muted">${process} · ${output}</div>
+        ${item.endedAt != null && html`<div class="small muted">End recorded at ${stamp(item.endedAt)}</div>`}
+    </li>`;
+}
+
+function JobStatus({ conversationId }) {
+    const [open, setOpen] = useState(false);
+    const [after, setAfter] = useState("");
+    const [page, setPage] = useState(null);
+    const [error, setError] = useState("");
+
+    useEffect(() => {
+        if (!open) {
+            return undefined;
+        }
+
+        let active = true;
+        let timer;
+
+        const load = async () => {
+            try {
+                const data = await api(
+                    `c/${conversationId}/background/jobs${after ? `?after=${encodeURIComponent(after)}` : ""}`,
+                );
+
+                if (active) {
+                    setPage(data);
+                    setError("");
+                }
+            } catch (failure) {
+                if (active) {
+                    setPage(null);
+                    setError(failure.message);
+                }
+            } finally {
+                if (active) {
+                    timer = setTimeout(load, LIST_EVERY_MS);
+                }
+            }
+        };
+
+        setPage(null);
+        setError("");
+        load();
+
+        return () => {
+            active = false;
+            clearTimeout(timer);
+        };
+    }, [conversationId, after, open]);
+
+    const rows = (items, empty) =>
+        items.length === 0
+            ? html`<p class="muted small">${empty}</p>`
+            : html`<ul>${items.map(
+                  (item) => html`<${JobAttempt}
+            key=${`${item.worker}:${item.attemptId}`}
+            item=${item}
+        />`,
+              )}</ul>`;
+
+    return html`<details class="job-status" onToggle=${(event) => setOpen(event.currentTarget.open)}>
+        <summary>Job status and recent outcomes</summary>
+        ${open && error && html`<p role="alert">${error}</p>`}
+        ${open && !error && !page && html`<${Loader} label="Looking" />`}
+        ${
+            open &&
+            page &&
+            html`<div>
+            <h3>Recent timeouts, failures, stops and losses</h3>
+            ${rows(page.failures, "None recorded on this page.")}
+            <h3>Current attempts</h3>
+            ${rows(page.current, "No current attempts on this page.")}
+            ${page.truncated && html`<p class="muted small">Showing a limited set of recent records.</p>`}
+            ${
+                page.next &&
+                html`<button class="button small" onClick=${() => setAfter(page.next)}>
+                More workers
+            </button>`
+            }
+        </div>`
+        }
+        ${
+            open &&
+            after &&
+            html`<button class="button small" onClick=${() => setAfter("")}>
+            First page
+        </button>`
+        }
+    </details>`;
 }
 
 /** One command and what it prints, or a row to pick one of the session's commands. */
@@ -29,7 +161,8 @@ export function BackgroundSheet({ task: opened }) {
     const steer = canSteer();
     const [tasks, setTasks] = useState(null);
     const [selected, setSelected] = useState(opened ?? null);
-    const [log, setLog] = useState({ text: "", skipped: 0, item: null });
+    const [received, setLog] = useState(null);
+    const log = received?.attempt === selected ? received : { text: "", skipped: 0, item: null };
     const [follow, setFollow] = useState(true);
     const box = useRef(null);
     const row = useRef(null);
@@ -75,7 +208,7 @@ export function BackgroundSheet({ task: opened }) {
         let looking = false;
 
         from.current = undefined;
-        setLog({ text: "", skipped: 0, item: null });
+        setLog(null);
 
         const load = () => {
             if (ended || looking) {
@@ -98,8 +231,11 @@ export function BackgroundSheet({ task: opened }) {
                         ended = !isLive(data.item);
                         from.current = data.to;
                         setLog((was) => ({
-                            text: (was.text + data.text).slice(-CHARS),
-                            skipped: was.skipped + data.skipped,
+                            attempt: selected,
+                            text: ((was?.attempt === selected ? was.text : "") + data.text).slice(
+                                -CHARS,
+                            ),
+                            skipped: (was?.attempt === selected ? was.skipped : 0) + data.skipped,
                             item: data.item,
                         }));
                     },
@@ -162,34 +298,39 @@ export function BackgroundSheet({ task: opened }) {
         onClose=${closeSheet}
         actions=${live && steer ? html`<button class="button small" onClick=${stop}>Stop</button>` : null}
     >
+        <${JobStatus} conversationId=${conversationId} />
         ${tasks === null && html`<${Loader} label="Looking" />`}
-        ${
-            tasks?.length === 0 &&
-            html`<p class="muted">
-                No command has run in the background in this session. Pi starts one with its background tool.
-            </p>`
-        }
+        ${tasks?.length === 0 && html`<p class="muted">No background commands in this session.</p>`}
         ${
             (tasks?.length ?? 0) > 0 &&
             html`<div class="background-tasks" role="tablist" aria-label="Background commands" ref=${row}>
-                ${tasks.map(
-                    (each) => html`<button
+                ${tasks.map((each) => {
+                    const tone = taskTone(each);
+                    const exitLabel = isLive(each)
+                        ? ""
+                        : each.status === "exited" && each.code !== null
+                          ? `exit ${each.code}`
+                          : each.status;
+
+                    return html`<button
                         type="button"
                         role="tab"
                         key=${each.id}
-                        class=${`background-task ${each.id === selected ? "on" : ""}`}
+                        class=${`background-task ${each.id === selected ? "on" : ""} ${tone}`}
                         aria-selected=${each.id === selected}
+                        title=${`${each.command} — ${each.outcome}`}
                         onClick=${() => setSelected(each.id)}
                     >
                         ${
                             isLive(each)
                                 ? html`<${Spinner} hidden=${true} />`
-                                : html`<span class="mark" aria-hidden="true"></span>`
+                                : html`<span class=${`mark ${tone}`} aria-hidden="true"></span>`
                         }
                         <span class="mono">${each.id}</span>
                         <span class="what">${each.command}</span>
-                    </button>`,
-                )}
+                        ${exitLabel && html`<span class=${`background-code ${tone}`}>${exitLabel}</span>`}
+                    </button>`;
+                })}
             </div>`
         }
         ${
@@ -199,22 +340,34 @@ export function BackgroundSheet({ task: opened }) {
                     <${Icon} name="terminal" size=${14} />
                     <span class="mono grow">${task.command}</span>
                 </div>
+                ${
+                    isAgyTask(task) &&
+                    agyViewer() &&
+                    html`<div class="background-agy">
+                        <button
+                            class="button small"
+                            data-part="open-agy-run"
+                            onClick=${() =>
+                                openAgyRun(conversationId, task.id, live ? undefined : "report")}
+                        >
+                            <${Icon} name="terminal" size=${14} />
+                            Open Antigravity run
+                        </button>
+                    </div>`
+                }
                 <div class="muted small background-said">
                     ${log.item?.outcome ?? task.outcome} · ${took(log.item ?? task)}
-                    ${live ? "" : " · it ends here"}
                 </div>
                 <div class="background-log" ref=${box} onScroll=${onScroll} tabindex="0">
                     ${
                         log.text === ""
-                            ? html`<p class="muted small">It printed nothing yet.</p>`
+                            ? html`<p class="muted small">No output yet.</p>`
                             : html`<pre>${log.text}</pre>`
                     }
                 </div>
                 ${
                     log.skipped > 0 &&
-                    html`<p class="muted small">
-                        ${`${log.skipped} bytes before this not shown: the log grew past what the sheet keeps, or its oldest part went.`}
-                    </p>`
+                    html`<p class="muted small">${`${log.skipped} earlier bytes omitted.`}</p>`
                 }
                 ${
                     !follow &&

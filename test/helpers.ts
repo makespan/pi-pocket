@@ -1,12 +1,13 @@
 // What the server tests share: an isolated Pi install and data folder, a scripted model, and small helpers. Import
 // this before anything from src/: it points Pi's config at a temporary folder first.
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { FauxResponseStep } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider, fauxText } from "@earendil-works/pi-ai/providers/faux";
 import { type ConversationId, UsageDoc } from "@earendil-works/pi-durable";
+import type { PocketApp } from "../src/server/app.ts";
 import type { Attachment } from "../src/server/commands.ts";
 import type { User } from "../src/server/config.ts";
 import type { LimitTuning } from "../src/server/limit-gate.ts";
@@ -14,7 +15,14 @@ import type { Client } from "../src/server/room.ts";
 
 export const context = BACKGROUND_CONTEXT;
 
-export const root = mkdtempSync(join(tmpdir(), "pi-pocket-test-"));
+// Its real path: on macOS the temporary folder is under `/var`, a link to `/private/var`, and the app gives the real path
+// of the folders it works in.
+export const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-pocket-test-")));
+/**
+ * A loopback address of its own for a test's server, apart from other tests' `127.0.0.1`. macOS answers only on
+ * `127.0.0.1`: a listen on `127.0.0.2` fails there.
+ */
+export const loopback = process.platform === "darwin" ? "127.0.0.1" : "127.0.0.2";
 // Isolate from the real Pi install: its auth, settings, skills, and Lancet Guard.
 process.env.PI_CODING_AGENT_DIR = join(root, "agent");
 process.env.PI_POCKET_GUARD = "off";
@@ -34,8 +42,6 @@ mkdirSync(work);
 /** The home folder the app finds `~/.agents/skills` in, for the same isolation. */
 export const home = join(root, "home");
 mkdirSync(home);
-
-const { PocketApp } = await import("../src/server/app.ts");
 
 export type App = Awaited<ReturnType<typeof PocketApp.open>>;
 
@@ -84,12 +90,14 @@ export function scriptedModel(route: FauxResponseStep = echo) {
 }
 
 /** Open the app on `dataDir` with the scripted model. Opening the same folder again is a restart; `now` moves its clock. */
-export function openApp(
+export async function openApp(
     model: ReturnType<typeof scriptedModel>,
     dataDir = join(root, "data"),
     now?: () => number,
     limits?: Partial<LimitTuning>,
 ): Promise<App> {
+    const { PocketApp } = await import("../src/server/app.ts");
+
     return PocketApp.open({
         dataDir,
         defaultCwd: work,

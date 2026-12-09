@@ -26,6 +26,7 @@ import { attribute, clip, defang, quoted } from "./fence.ts";
 import {
     fromWriter,
     type Gh,
+    GhViewers,
     login as loginOf,
     mentionsPi,
     originRepo,
@@ -199,18 +200,28 @@ async function counts(
 }
 
 /** A log as Pi reads it best: no colours, timestamps, or `gh`'s job and step columns. */
-function cleanLog(text: string): string {
+export function cleanLog(text: string): string {
     return text
         .split("\n")
         .map((line) =>
             line
                 .replace(/^[^\t]*\t[^\t]*\t/, "")
-                // ANSI colour codes.
-                .replace(/\u001b\[[0-9;]*m/g, "")
+                // ANSI escape codes: colours, and the cursor and erase codes that progress output uses.
+                .replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "")
                 .replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z ?/, ""),
         )
         .join("\n")
         .trim();
+}
+
+/**
+ * Whether GitHub's time `at` is at or after `since`, as instants. GitHub gives whole seconds and `since` has
+ * milliseconds, so a remark in the second the watch began counts.
+ */
+export function atOrAfter(at: string | undefined, since: string): boolean {
+    const time = at === undefined ? Number.NaN : Date.parse(at);
+
+    return time >= Math.floor(Date.parse(since) / 1000) * 1000;
 }
 
 const fence = (name: string, text: string) =>
@@ -238,6 +249,8 @@ export type WatchRequest = {
     byPi?: boolean;
     /** The same key sets up the same watch once: a tool call replayed after a restart finds it. */
     key?: string;
+    /** Stop automatically after waking the session once (useful when waiting on a single PR bot review). */
+    once?: boolean;
 };
 
 export class Watches {
@@ -246,7 +259,7 @@ export class Watches {
     gh: Gh = runGh;
     timing = { soon: LOOK_SOON_MS, quiet: LOOK_MS, retry: RETRY_MS };
     /** Who `gh` is signed in as on each host, and when that was asked. */
-    readonly #viewers = new Map<string, { login: string; at: number }>();
+    readonly #viewers = new GhViewers();
     readonly task: Task<WatchInput, WatchState, null, object>;
 
     constructor(app: PocketApp) {
@@ -336,9 +349,9 @@ export class Watches {
             );
         }
 
-        const person = app.config.userById(personId ?? meta.createdBy ?? "");
+        const person = app.steeringUser(id, personId);
 
-        if (person === undefined || person.role === "viewer") {
+        if (person === undefined) {
             throw new HttpError(403, "A watch works for someone who can steer here.");
         }
 
@@ -476,6 +489,10 @@ export class Watches {
             const doc = await tx.doc(WatchDoc, id);
             const current = doc.watch;
 
+            if (app.steeringUser(id, person.id) === undefined) {
+                throw new HttpError(403, "A watch needs someone who can steer here.");
+            }
+
             if (
                 current !== undefined &&
                 ((request.key !== undefined && current.key === request.key) ||
@@ -483,6 +500,18 @@ export class Watches {
                         current.repo === repo &&
                         current.number === number))
             ) {
+                if (
+                    request.once === true &&
+                    current.status === "watching" &&
+                    current.max !== 1 &&
+                    (request.key === undefined || current.key !== request.key)
+                ) {
+                    throw new HttpError(
+                        409,
+                        `This session already watches PR #${current.number}: stop it before starting a one-shot watch.`,
+                    );
+                }
+
                 return JSON.parse(JSON.stringify(current)) as PrWatch;
             }
 
@@ -515,7 +544,7 @@ export class Watches {
                 // The first look comes at once: checks may have failed already.
                 next: now,
                 sent: 0,
-                max: MAX_SENT,
+                max: request.once === true ? 1 : MAX_SENT,
                 since: new Date(now).toISOString(),
                 seen: [],
                 lastNewsAt: now,
@@ -553,25 +582,8 @@ export class Watches {
     // ─── Looking ────────────────────────────────────────────────────────────
 
     /** Who `gh` is signed in as on a host (github.com when none), asked at most hourly. */
-    async #login(host: string | undefined): Promise<string> {
-        const now = this.#app.now();
-        const key = host ?? "github.com";
-        let viewer = this.#viewers.get(key);
-
-        if (viewer === undefined || now - viewer.at > 3_600_000) {
-            const login = await this.gh([
-                "api",
-                ...(host === undefined ? [] : ["--hostname", host]),
-                "user",
-                "--jq",
-                ".login",
-            ]);
-
-            viewer = { login: login.trim(), at: now };
-            this.#viewers.set(key, viewer);
-        }
-
-        return viewer.login;
+    #login(host: string | undefined): Promise<string> {
+        return this.#viewers.login(this.gh, host, this.#app.now());
     }
 
     /** The PR as GitHub has it now: its state, its last commit's checks, and its remarks since `since`. */
@@ -599,7 +611,7 @@ export class Watches {
         };
         const login = await this.#login(host);
         const remarks: Remark[] = [];
-        const fresh = (at: string | undefined) => at !== undefined && at >= watch.since;
+        const fresh = (at: string | undefined) => atOrAfter(at, watch.since);
 
         for (const comment of pr.comments ?? []) {
             const body = (comment.body ?? "").trim();
@@ -749,6 +761,10 @@ export class Watches {
             return runtime.commit(() => finished, context);
         }
 
+        if (app.steeringUser(id, watch.by) === undefined) {
+            return this.#end(runtime, "failed", context, "its person can no longer steer here");
+        }
+
         // Triggers are off: the watch waits, and asks GitHub nothing.
         if (!this.running) {
             return this.#again(runtime, this.timing.quiet, {}, context);
@@ -896,9 +912,9 @@ export class Watches {
             return runtime.commit(() => finished, context);
         }
 
-        const person = app.config.userById(watch.by);
+        const person = app.steeringUser(id, watch.by);
 
-        if (person === undefined || person.role === "viewer" || !app.canSee(person, id)) {
+        if (person === undefined) {
             return this.#end(runtime, "failed", context, "its person can no longer steer here");
         }
 
@@ -967,6 +983,14 @@ export class Watches {
             item.conflictSha = state.conflictSha ?? item.conflictSha;
             item.lastNewsAt = app.now();
             item.errors = 0;
+
+            if (item.max === 1 && item.sent >= 1) {
+                item.status = "gave-up";
+                item.note = "woke once as asked";
+
+                return finished;
+            }
+
             delete item.note;
             item.next = app.now() + this.timing.soon;
 
@@ -1105,7 +1129,9 @@ export function endedText(watch: PrWatch): string {
         case "closed":
             return "until it was closed";
         case "gave-up":
-            return `until there was more to tell than its ${watch.max} messages`;
+            return watch.max === 1 && watch.note !== undefined
+                ? watch.note
+                : `until there was more to tell than its ${watch.max} messages`;
         case "expired":
             return "for two weeks with nothing new, then stopped";
         case "failed":

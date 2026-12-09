@@ -300,6 +300,9 @@ function richKind(name, source) {
     return undefined;
 }
 
+/** Count lines in a code block, ignoring one trailing newline. */
+const lineCount = (text) => text.replace(/\n$/, "").split("\n").length;
+
 /**
  * A code block as the app draws it: a bar with its language (or "text") and a copy button above it, its code colored,
  * and a long one folded. A block that shows something besides its code is marked with its kind for `markdownParts`.
@@ -341,12 +344,19 @@ function codeBlock(pre, fold) {
     head.append(label, copy);
     wrap.append(head, pre);
 
-    const lines = source.split("\n").length;
+    const lines = lineCount(source);
 
     if (fold && lines > LONG_CODE) {
+        const foldTop = document.createElement("button");
         const more = document.createElement("button");
 
         wrap.classList.add("long");
+        foldTop.className = "code-fold";
+        foldTop.type = "button";
+        foldTop.dataset.more = "";
+        foldTop.textContent = "Fold";
+        foldTop.hidden = true;
+        head.append(foldTop);
         more.className = "code-more";
         more.type = "button";
         more.dataset.more = "";
@@ -737,17 +747,44 @@ const FILE_TYPES = new Set(
 
 /**
  * Whether inline code names a file: `src/app.ts`, `./run.sh`, `~/notes.md`, `app.ts:42`, `package.json`. A path with
- * folders needs an extension of some kind; a bare name needs a common one.
+ * folders needs an extension of some kind; a bare name needs a common one. A folder can end in `/`
+ * (`reports/2026/`). A name can hold single spaces (`~/Documents/Q2 review/plan/`, `notes/Site visit.md`), as many
+ * folders people make do; then the path needs a `/`, so that a phrase in code (`npm run build`) or a slash command
+ * with words after it (`/compact keep the plan`) stays code. In inline code (not `linked`), a command with a path
+ * after it (`git diff src/app.ts`, `/model openai/gpt-5`) stays code too: no word is a flag, and the first name holds
+ * no space unless the path starts with `~/`, `./`, or `../`. A spaced path at the top (`/`) needs two names.
  */
-function looksLikePath(text) {
+function looksLikePath(text, linked = false) {
     if (text.length > 300) {
         return false;
     }
 
-    // Anchored at home, the top, or here: `~/.bashrc`, `/etc/hosts`, `./run`.
+    const spaced = text.includes(" ");
+
+    if (spaced && !linked) {
+        const first = /^(?:~|\.{1,2})\//.test(text) ? "" : text.replace(/^\//, "").split("/")[0];
+
+        // A path ends with its file's extension or a folder's `/`, and a name with an extension ends its path: so
+        // `./run.sh prod`, `/usr/bin/env node`, `src/a.ts and src/b.ts`, and `/etc/hosts (read-only)` stay code.
+        if (
+            first.includes(" ") ||
+            /(?:^| )--?\w/.test(text) ||
+            /\.[A-Za-z][A-Za-z0-9]*[,;]? /.test(text) ||
+            !/(?:\/|\.[A-Za-z0-9]{1,10}(?::\d+(?:-\d+)?)?)$/.test(text)
+        ) {
+            return false;
+        }
+    }
+
+    // A name: no space at its start or end, and never two in a row.
+    const name = spaced ? "[\\w@.+&(),-]+(?: [\\w@.+&(),-]+)*" : "[\\w@.+-]+";
+    const line = "(?::\\d+(?:-\\d+)?)?";
+
+    // Anchored at home, the top, or here: `~/.bashrc`, `/etc/hosts`, `./run`, `~/Documents/Q2 review/`.
     if (
-        /^(?:~|\.{1,2}|)\/[\w@.+-]+(?:\/[\w@.+-]+)*(?::\d+(?:-\d+)?)?$/.test(text) &&
-        text !== "/"
+        new RegExp(`^(?:~|\\.{1,2}|)\\/${name}(?:\\/${name})*(?:\\/|${line})$`).test(text) &&
+        text !== "/" &&
+        (!spaced || !text.startsWith("/") || text.replace(/\/$/, "").split("/").length > 2)
     ) {
         return true;
     }
@@ -756,10 +793,18 @@ function looksLikePath(text) {
         return true;
     }
 
-    const match =
-        /^((?:[\w@.+-]+\/)*)([\w@+-][\w@.+-]*\.([A-Za-z0-9]{1,10}))(?::\d+(?:-\d+)?)?$/.exec(text);
+    // A folder by its ending `/`, with a folder before it: `reports/Q2 review/plan/`.
+    if (new RegExp(`^${name}(?:\\/${name})+\\/$`).test(text)) {
+        return true;
+    }
 
-    return match !== null && (match[1] !== "" || FILE_TYPES.has(match[3].toLowerCase()));
+    const match = new RegExp(
+        `^((?:${name}\\/)*)(${spaced ? "[\\w@+&(),-]" : "[\\w@+-]"}${spaced ? "(?:[\\w@.+&(),-]| (?! ))*" : "[\\w@.+-]*"}\\.([A-Za-z0-9]{1,10}))${line}$`,
+    ).exec(text);
+
+    return (
+        match !== null && (match[1] !== "" || (!spaced && FILE_TYPES.has(match[3].toLowerCase())))
+    );
 }
 
 /** A local file link, using the same path recognition as inline code. App routes and URL schemes stay links. */
@@ -781,7 +826,7 @@ function linkedPath(href) {
         return null;
     }
 
-    return looksLikePath(path) ? path : null;
+    return looksLikePath(path, true) ? path : null;
 }
 
 /** The folder of the Markdown file being rendered (`Markdown`'s `base`): its relative links name its neighbors. */
@@ -959,10 +1004,17 @@ document.addEventListener("click", (event) => {
     }
 
     const open = block.classList.toggle("open");
+    const lines = lineCount(block.querySelector("pre")?.textContent ?? "");
+    const more = block.querySelector(".code-more");
+    const fold = block.querySelector(".code-fold");
 
-    button.textContent = open
-        ? "Fold"
-        : `Show all ${block.querySelector("pre")?.textContent.split("\n").length ?? ""} lines`;
+    if (more) {
+        more.textContent = open ? "Fold" : `Show all ${lines} lines`;
+    }
+
+    if (fold) {
+        fold.hidden = !open;
+    }
 });
 
 /** Copy text, with a fallback for plain-http addresses, where the clipboard API does not exist. */
@@ -1013,6 +1065,42 @@ export function formatTokens(count) {
     }
 
     return String(count);
+}
+
+/** How long ago `at` (ms) was, in words: "just now", "5 minutes ago", "3 hours ago", "2 days ago". */
+export function formatAgo(at) {
+    const minutes = Math.max(0, Math.round((Date.now() - at) / 60_000));
+
+    if (minutes < 1) {
+        return "just now";
+    }
+
+    if (minutes < 60) {
+        return `${minutes} minute${minutes === 1 ? "" : "s"} ago`;
+    }
+
+    const hours = Math.round(minutes / 60);
+
+    if (hours < 48) {
+        return `${hours} hour${hours === 1 ? "" : "s"} ago`;
+    }
+
+    return `${Math.round(hours / 24)} days ago`;
+}
+
+/** A span of time (ms), short: "18s", "2m 04s", "1h 02m". */
+export function formatDuration(ms) {
+    const seconds = Math.max(0, Math.round(ms / 1000));
+
+    if (seconds < 60) {
+        return `${seconds}s`;
+    }
+
+    if (seconds < 3600) {
+        return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
+    }
+
+    return `${Math.floor(seconds / 3600)}h ${String(Math.floor(seconds / 60) % 60).padStart(2, "0")}m`;
 }
 
 export function formatBytes(bytes) {
@@ -1195,9 +1283,14 @@ export const ATTACHMENTS_HEADING = "\n\nAttached files (saved on the server):\n"
  * before 0.14.0, has the heading without the blank line before it.
  */
 export function splitAttachments(text) {
-    return (text.startsWith(ATTACHMENTS_HEADING.trimStart()) ? `\n\n${text}` : text).split(
-        ATTACHMENTS_HEADING,
-    );
+    const whole = text.startsWith(ATTACHMENTS_HEADING.trimStart()) ? `\n\n${text}` : text;
+    // The server puts the list last, so only the last heading counts, and never one inside a linked session's fenced
+    // message: an answer that quotes the heading keeps all its words.
+    const at = whole.lastIndexOf(ATTACHMENTS_HEADING);
+
+    return at === -1 || at < whole.lastIndexOf("\n</linked-session-message>")
+        ? [whole]
+        : [whole.slice(0, at), whole.slice(at + ATTACHMENTS_HEADING.length)];
 }
 
 /** What a person wrote in a message to Pi, without the list of attached files. */
@@ -1210,13 +1303,21 @@ export function replyText(entry) {
     return entry.blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
 }
 
-/** `~/x` for paths under home. */
+/** `~/x` for paths under home, and friendly labels for Gondolin sandbox URIs. */
 export function shortPath(path, home) {
     if (!path) {
         return "";
     }
 
-    if (home && (path === home || path.startsWith(`${home}/`))) {
+    const sandbox = String(path).match(/^gondolin:\/\/([^/]+)(?:\/(.*))?$/);
+
+    if (sandbox) {
+        const sub = sandbox[2] && sandbox[2] !== "workspace" ? `/${sandbox[2]}` : "";
+
+        return `sandbox:${sandbox[1]}${sub}`;
+    }
+
+    if (home && (path === home || path.startsWith(`${home}/`) || path.startsWith(`${home}\\`))) {
         return `~${path.slice(home.length)}`;
     }
 
@@ -1228,6 +1329,8 @@ const ICONS = {
     // PiP: a small orb with a glint.
     pip: "M12 20a8 8 0 100-16 8 8 0 000 16zM8.5 11a3.5 3.5 0 013.5-3.5",
     more: "M5 12h.01M12 12h.01M19 12h.01",
+    // A page with lines of text: Plan, in the message box's ⋯ menu.
+    plan: "M6 3h9l4 4v14H6zM9 12h7M9 16h5",
     close: "M6 6l12 12M18 6L6 18",
     reply: "M9 14L4 9l5-5M4 9h10a6 6 0 016 6v4",
     send: "M12 19V5M5 12l7-7 7 7",
@@ -1238,6 +1341,7 @@ const ICONS = {
     clip: "M21 11.5l-8.6 8.6a5 5 0 01-7.1-7.1l8.6-8.6a3.3 3.3 0 014.7 4.7l-8.6 8.6a1.7 1.7 0 01-2.4-2.4l7.9-7.9",
     plus: "M12 5v14M5 12h14",
     artifact: "M4 5h16v14H4zM4 9h16M8 5v4",
+    trash: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6",
     folder: "M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z",
     file: "M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8zM14 3v5h5",
     diff: "M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8zM14 3v5h5M9 11.5h6M12 8.5v6M9 17.5h6",
@@ -1284,6 +1388,10 @@ const ICONS = {
     fit: "M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5",
     // Compact: two rules, and what is between them pressed toward the middle.
     compact: "M4 3h16M4 21h16M12 6v5M9 8l3 3 3-3M12 18v-5M9 16l3-3 3 3",
+    // Fold all folders: two chevrons pointing toward the middle.
+    collapse: "M7 20l5-5 5 5M7 4l5 5 5-5",
+    // Settings: three horizontal sliders.
+    sliders: "M4 6h5M13 6h7M9 4v4M4 12h11M19 12h1M15 10v4M4 18h3M11 18h9M7 16v4",
     // Taking turns: a steering wheel.
     wheel: "M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18zM12 10a2 2 0 1 0 0 4 2 2 0 1 0 0-4zM3.3 11.2l6.7.6M20.7 11.2l-6.7.6M12 14v6.9",
 };
@@ -1923,12 +2031,12 @@ export const BOTTOM_SHEETS = matchMedia("(max-width: 699px)");
  */
 export const WIDE = matchMedia("(min-width: 960px)");
 
-/** No pointer that hovers (a touch screen): what only hovering shows, such as a row's buttons, is not drawn. */
-export const NO_HOVER = matchMedia("(hover: none)");
+/** A session list, a working pane, and a navigation drawer fit side by side. */
+export const NAV_BESIDE = matchMedia("(min-width: 1200px)");
 
 // Each changing (a window resized, a phone turned, a mouse plugged in) draws the app again, with or without them: a sheet
 // open as the phone turns gets its drag to close, or lets go of it.
-for (const query of [WIDE, NO_HOVER, BOTTOM_SHEETS]) {
+for (const query of [WIDE, NAV_BESIDE, BOTTOM_SHEETS]) {
     query.addEventListener("change", () => store.set({}));
 }
 
@@ -1953,22 +2061,47 @@ export const scrimPress = (close) => (event) =>
     close();
 
 /** A bottom sheet on phones, a centered dialog on wide screens. */
-export function Sheet({ title, onClose, children, wide = false, actions = null, className = "" }) {
+export function Sheet({
+    title,
+    onClose,
+    children,
+    wide = false,
+    actions = null,
+    className = "",
+    eyebrow = null,
+}) {
     const ref = useRef(null);
     const onBack = useContext(SheetBack);
     const info = useContext(SheetInfo);
+
+    const beside = info?.navigation === "beside" || info?.navigation === "sidebar";
+    const hosted = info !== null;
 
     useDragToClose(ref, { dir: "down", onClose, enabled: BOTTOM_SHEETS.matches });
 
     // Not the Esc that ends an input method's composing, which belongs to the field.
     useEffect(() => {
-        const onKey = (event) =>
-            event.key === "Escape" && !event.isComposing && event.keyCode !== 229 && onClose();
+        const onKey = (event) => {
+            if (
+                event.key !== "Escape" ||
+                event.isComposing ||
+                event.keyCode === 229 ||
+                event.defaultPrevented ||
+                store.state.launcher ||
+                (store.state.auth && hosted) ||
+                info?.closing
+            ) {
+                return;
+            }
+
+            event.preventDefault();
+            (info?.navigationTrail ? (onBack ?? onClose) : onClose)();
+        };
 
         addEventListener("keydown", onKey);
 
         return () => removeEventListener("keydown", onKey);
-    }, [onClose]);
+    }, [onClose, onBack, hosted, info?.closing]);
     // Keys go to the sheet, not the message box behind it, unless something inside already took focus. Its field marked
     // autofocus takes them where a keyboard is at hand (the browser skips the attribute, the page already having focus);
     // on touch screens the sheet does, so no keyboard pops up over it.
@@ -1982,7 +2115,7 @@ export function Sheet({ title, onClose, children, wide = false, actions = null, 
 
             (field ?? sheet).focus({ preventScroll: true });
         }
-    }, []);
+    }, [beside]);
 
     return html`<div
         class="overlay"
@@ -1997,8 +2130,8 @@ export function Sheet({ title, onClose, children, wide = false, actions = null, 
             data-size=${wide ? "wide" : undefined}
             data-state=${info?.closing ? "closing" : undefined}
             ref=${ref}
-            role="dialog"
-            aria-modal="true"
+            role=${beside ? "region" : "dialog"}
+            aria-modal=${beside ? undefined : "true"}
             aria-label=${title}
             tabindex="-1"
             onKeyDown=${scrollFromKeys}
@@ -2011,6 +2144,7 @@ export function Sheet({ title, onClose, children, wide = false, actions = null, 
                         <${Icon} name="back" size=${18} />
                     </button>`
                 }
+                ${eyebrow && html`<div class="sheet-eyebrow"><${Icon} name="grid" size=${13} /> ${eyebrow}</div>`}
                 <h2>${title}</h2>
                 ${actions}
                 <button class="icon-button" onClick=${onClose} aria-label="Close">
@@ -2018,6 +2152,13 @@ export function Sheet({ title, onClose, children, wide = false, actions = null, 
                 </button>
             </header>
             <div class="sheet-body" data-part="sheet-body">${children}</div>
+            ${
+                info?.navigation &&
+                !BOTTOM_SHEETS.matches &&
+                html`<footer class="navigation-keys">
+                    <kbd>Esc</kbd> ${onBack ? "Go back" : "Close menu"}
+                </footer>`
+            }
         </section>
     </div>`;
 }

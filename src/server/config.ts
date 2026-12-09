@@ -43,6 +43,8 @@ export interface User {
     role: Role;
     /** sha256 of the user's login token; the token itself is only kept for the owner. */
     tokenHash: string;
+    /** Changes when sign-out cannot persist revocation in the push store. */
+    pushGeneration?: string;
     createdAt: number;
     lastSeen?: number;
     /** Conversation ids of the only sessions this person may open; absent means every session. */
@@ -116,17 +118,24 @@ interface PocketConfig {
     themeDefault?: ThemeDefault;
     /** Extension modules (file names in `src/server/extensions/`) the owner turned off. */
     disabledExtensions?: string[];
-    /** Extension modules the owner turned on. Matters for modules that are off by default, like Lancet Guard. */
+    /** Extension modules enabled at profile creation or by the owner; overrides the loader's legacy defaults. */
     enabledExtensions?: string[];
     /** "others": a guest cannot allow a risky call that their own message led to. Absent: anyone who can steer may. */
     approvals?: ApprovalRule;
     /** The tokens of context above which PiP compacts itself once idle; 0: only as sessions do. Absent: the default. */
     pipCompactAt?: number;
+    /** Optional per-model auto-compaction thresholds for ordinary sessions (`provider/modelId` → tokens). */
+    modelAutoCompactAt?: Record<string, number>;
     /**
      * The models (`provider/modelId`) Pi may start subagents on, as the owner allowed them.
      * Absent or empty: none, and subagents always run on their session's model.
      */
     subagentModels?: string[];
+    /**
+     * The classifier model (`provider/modelId`) modules use when their own setting is empty, as the owner chose it in
+     * Providers. Absent: none chosen, and the classifier features do nothing.
+     */
+    classifierModel?: string;
     /** The most hours a run waits for a model's limit to clear (`limit-gate.ts`); 0: it does not wait. Absent: 6. */
     limitWaitHours?: number;
     /**
@@ -177,6 +186,13 @@ export class ConfigStore {
             this.#config = {
                 version: 1,
                 ownerToken,
+                // Seed new profiles only. Missing flags in an existing profile must keep their old meaning.
+                enabledExtensions: [
+                    "agent-teams.ts",
+                    "pocket-relay.ts",
+                    "relay-triage.ts",
+                    "run-outcomes.ts",
+                ],
                 users: [
                     {
                         id: randomUUID(),
@@ -280,6 +296,53 @@ export class ConfigStore {
         this.save();
     }
 
+    /** Optional per-model auto-compaction thresholds for ordinary sessions (`provider/modelId` → tokens). */
+    get modelAutoCompactAt(): Readonly<Record<string, number>> {
+        const raw = this.#config.modelAutoCompactAt;
+
+        if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+            return {};
+        }
+
+        const out: Record<string, number> = {};
+
+        for (const [spec, tokens] of Object.entries(raw)) {
+            const key = spec.trim();
+            const slash = key.indexOf("/");
+
+            if (
+                slash > 0 &&
+                slash < key.length - 1 &&
+                typeof tokens === "number" &&
+                Number.isSafeInteger(tokens) &&
+                tokens > 0
+            ) {
+                out[key] = tokens;
+            }
+        }
+
+        return out;
+    }
+
+    setModelAutoCompactAt(model: string, tokens: number | undefined): void {
+        const key = model.trim();
+        const next: Record<string, number> = { ...this.modelAutoCompactAt };
+
+        if (tokens === undefined) {
+            delete next[key];
+        } else {
+            next[key] = tokens;
+        }
+
+        if (Object.keys(next).length === 0) {
+            delete this.#config.modelAutoCompactAt;
+        } else {
+            this.#config.modelAutoCompactAt = next;
+        }
+
+        this.save();
+    }
+
     /** The models Pi may start subagents on (`provider/modelId`); empty: none. */
     get subagentModels(): readonly string[] {
         const models = this.#config.subagentModels;
@@ -298,6 +361,24 @@ export class ConfigStore {
             delete this.#config.subagentModels;
         } else {
             this.#config.subagentModels = [...models];
+        }
+
+        this.save();
+    }
+
+    /** The owner's shared classifier model (`provider/modelId`); undefined: none chosen. */
+    get classifierModel(): string | undefined {
+        const model = this.#config.classifierModel;
+
+        // Read from a file people may have edited: only a provider/modelId string counts.
+        return typeof model === "string" && model.indexOf("/") > 0 ? model.trim() : undefined;
+    }
+
+    set classifierModel(model: string | undefined) {
+        if (model === undefined) {
+            delete this.#config.classifierModel;
+        } else {
+            this.#config.classifierModel = model;
         }
 
         this.save();
@@ -392,6 +473,44 @@ export class ConfigStore {
 
     userById(id: string): User | undefined {
         return this.#config.users.find((user) => user.id === id);
+    }
+
+    pushCredential(id: string): string | undefined {
+        const user = this.userById(id);
+
+        if (user === undefined) {
+            return undefined;
+        }
+
+        // External people have no bearer token. Their permanent identity binding supplies the same revocable push
+        // generation without creating a token that native sign-in can accept. A tombstone has no live user.
+        const credential =
+            user.tokenHash ||
+            ((this.#config.externalBindings ?? []).some((binding) => binding.userId === id)
+                ? `external:${id}`
+                : undefined);
+
+        return credential === undefined
+            ? undefined
+            : hashToken(`push:${credential}:${user.pushGeneration ?? ""}`);
+    }
+
+    revokeUserPush(id: string): void {
+        const user = this.userById(id);
+
+        if (user !== undefined) {
+            const previous = user.pushGeneration;
+
+            user.pushGeneration = randomUUID();
+
+            try {
+                this.save();
+            } catch (error) {
+                user.pushGeneration = previous;
+
+                throw error;
+            }
+        }
     }
 
     addUser(name: string, role: Role, sessions?: string[]): { user: User; token: string } {

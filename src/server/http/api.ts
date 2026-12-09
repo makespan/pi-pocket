@@ -3,11 +3,13 @@
  * which a form on another site cannot send. A conversation's routes are in `conversation-routes.ts`.
  */
 import { readdirSync, statSync } from "node:fs";
+import { access } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { homedir, networkInterfaces } from "node:os";
 import { dirname, join } from "node:path";
 import QRCode from "qrcode";
 import { MAX_PEEKS } from "../app.ts";
+import { MAX_SEEN_ITEMS } from "../seen.ts";
 import {
     type Auth,
     authCookieName,
@@ -18,6 +20,7 @@ import {
     origin,
     parseCookies,
     quickTunnelHost,
+    SIGN_IN_LINK_MS,
 } from "../auth.ts";
 import type { User } from "../config.ts";
 import { MAX_AVATAR, readAvatar } from "../avatars.ts";
@@ -46,6 +49,98 @@ function lanAddresses(): string[] {
         .flat()
         .filter((net) => net !== undefined && net.family === "IPv4" && !net.internal)
         .map((net) => net!.address);
+}
+
+/**
+ * The machine's drive roots on Windows (`C:\`, `R:\`, …), for the folder picker. Probed off the
+ * main thread with a bounded timeout so an unreachable mapped network drive can never freeze the
+ * server, and refreshed in the background at most once a minute. Empty on other platforms.
+ */
+const DRIVE_PROBE_TIMEOUT_MS = 1_500;
+const DRIVE_CACHE_TTL_MS = 60_000;
+let cachedDrives: { at: number; roots: string[] } | undefined;
+let refreshingDrives: Promise<string[]> | undefined;
+
+async function defaultDriveExists(path: string): Promise<boolean> {
+    try {
+        await access(path);
+
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+export async function probeWindowsDrives(
+    platform: NodeJS.Platform = process.platform,
+    exists: (path: string) => Promise<boolean> | boolean = defaultDriveExists,
+    timeoutMs: number = DRIVE_PROBE_TIMEOUT_MS,
+): Promise<string[]> {
+    if (platform !== "win32") {
+        return [];
+    }
+
+    const letters = [..."ABCDEFGHIJKLMNOPQRSTUVWXYZ"].map((letter) => `${letter}:\\`);
+    const checks = await Promise.all(
+        letters.map(async (root) => {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+
+            try {
+                const probe = Promise.resolve()
+                    .then(() => exists(root))
+                    .catch(() => false);
+                const timed = new Promise<boolean>((resolve) => {
+                    timer = setTimeout(() => resolve(false), timeoutMs);
+                    timer.unref?.();
+                });
+
+                return (await Promise.race([probe, timed])) ? root : undefined;
+            } finally {
+                if (timer !== undefined) {
+                    clearTimeout(timer);
+                }
+            }
+        }),
+    );
+
+    return checks.filter((root): root is string => root !== undefined);
+}
+
+function refreshWindowsDrives(): Promise<string[]> {
+    if (refreshingDrives === undefined) {
+        const pending = probeWindowsDrives().then((roots) => {
+            cachedDrives = { at: Date.now(), roots };
+
+            return roots;
+        });
+
+        refreshingDrives = pending;
+        pending
+            .catch(() => {})
+            .finally(() => {
+                if (refreshingDrives === pending) {
+                    refreshingDrives = undefined;
+                }
+            });
+    }
+
+    return refreshingDrives;
+}
+
+async function windowsDrives(): Promise<string[]> {
+    if (process.platform !== "win32") {
+        return [];
+    }
+
+    if (cachedDrives === undefined) {
+        return refreshWindowsDrives();
+    }
+
+    if (Date.now() - cachedDrives.at > DRIVE_CACHE_TTL_MS) {
+        void refreshWindowsDrives();
+    }
+
+    return cachedDrives.roots;
 }
 
 /** The `/api` routes. Each HTTP handler makes its own, and its event streams live as long as it does. */
@@ -150,7 +245,10 @@ export function createApi(options: HttpOptions, auth: Auth) {
 
         const [first, second, third, fourth] = parts;
 
-        if (auth.external && (first === "invite" || first === "logout")) {
+        if (
+            auth.external &&
+            (first === "invite" || first === "logout" || first === "sign-in-link")
+        ) {
             throw new HttpError(403, "Pairing is disabled by external authentication");
         }
 
@@ -229,6 +327,7 @@ export function createApi(options: HttpOptions, auth: Auth) {
         }
 
         if (first === "logout" && method === "POST") {
+            auth.endBrowserPush(user, request);
             clearAuthCookie(response, app.basePath);
 
             return json(response, 200, { ok: true });
@@ -239,13 +338,13 @@ export function createApi(options: HttpOptions, auth: Auth) {
         }
 
         if (first === "users" && second !== undefined && third === "remove" && method === "POST") {
-            app.removeUser(user, second);
+            await app.removeUser(user, second);
 
             return json(response, 200, { ok: true });
         }
 
         if (first === "users" && second !== undefined && third === undefined && method === "POST") {
-            app.setAccess(user, second, await readJson(request));
+            await app.setAccess(user, second, await readJson(request));
 
             return json(response, 200, app.people(user));
         }
@@ -278,6 +377,34 @@ export function createApi(options: HttpOptions, auth: Auth) {
                 body.ids.slice(0, MAX_PEEKS).map((id) => conversationId(String(id))),
                 body.seq as number | undefined,
             );
+
+            return json(response, 200, { ok: true });
+        }
+
+        // When this person looked at sessions, for their other tabs and devices (`seen.ts`). A look that is not whole is
+        // left out, and the rest still count.
+        if (first === "seen" && method === "POST") {
+            const body = await readJson<{ items?: unknown }>(request);
+
+            if (!Array.isArray(body.items) || body.items.length > MAX_SEEN_ITEMS) {
+                throw new HttpError(
+                    400,
+                    `items must be a list of at most ${MAX_SEEN_ITEMS} looks, each with a session id and a time`,
+                );
+            }
+
+            const looks = body.items.flatMap((item: unknown) => {
+                const { id, at } = (item ?? {}) as { id?: unknown; at?: unknown };
+
+                return Number.isSafeInteger(id) &&
+                    (id as number) >= 0 &&
+                    Number.isSafeInteger(at) &&
+                    (at as number) >= 0
+                    ? [{ id: id as number, at: at as number }]
+                    : [];
+            });
+
+            app.seen.add(user, looks);
 
             return json(response, 200, { ok: true });
         }
@@ -336,6 +463,52 @@ export function createApi(options: HttpOptions, auth: Auth) {
             );
 
             return json(response, 200, { pip: app.pip.state(user) });
+        }
+
+        // Assistant mode asks PiP: once for each request id, answered with the turn's first snapshot.
+        if (first === "pip" && second === "ask" && third === undefined && method === "POST") {
+            const body = await readJson<{ text?: unknown; requestId?: unknown }>(request);
+
+            return json(
+                response,
+                200,
+                await app.assistantTurns.ask(user, body.text, body.requestId),
+            );
+        }
+
+        // One turn of assistant mode, as a long poll: it answers when the turn differs from `v`, or after a while.
+        if (
+            first === "pip" &&
+            second === "turns" &&
+            third !== undefined &&
+            fourth === undefined &&
+            method === "GET"
+        ) {
+            const turn = /^\d{1,16}$/.test(third) ? Number(third) : NaN;
+            const have = Number(url.searchParams.get("have") ?? 0);
+            const gone = new AbortController();
+
+            if (!Number.isSafeInteger(turn) || turn <= 0) {
+                throw new HttpError(404, "No such turn");
+            }
+
+            response.on("close", () => gone.abort());
+
+            const snapshot = await app.assistantTurns.wait(
+                user,
+                turn,
+                Number.isSafeInteger(have) && have > 0 ? have : 0,
+                (url.searchParams.get("v") ?? "").slice(0, 32),
+                url.searchParams.get("visible") === "1",
+                gone.signal,
+            );
+
+            // The browser went away while it waited: nothing to answer.
+            if (response.destroyed || response.writableEnded) {
+                return;
+            }
+
+            return json(response, 200, snapshot);
         }
 
         // Webhooks: the ones this person may manage, with the address to give other services; making and removing one.
@@ -532,6 +705,25 @@ export function createApi(options: HttpOptions, auth: Auth) {
             return json(response, 200, await runningNow(app, user));
         }
 
+        // Usage left of each provider: for whoever may open the Providers sheet, the owner.
+        if (first === "usage" && second === undefined && method === "GET") {
+            requireOwner(user);
+
+            return json(response, 200, app.usageSnapshot());
+        }
+
+        if (first === "usage" && second === "refresh" && method === "POST") {
+            requireOwner(user);
+
+            const body = await readJson<{ provider?: unknown }>(request);
+            const provider =
+                typeof body.provider === "string" && body.provider.trim() !== ""
+                    ? body.provider.trim()
+                    : undefined;
+
+            return json(response, 200, await app.refreshUsage(provider));
+        }
+
         if (first === "spend" && method === "GET") {
             return json(response, 200, app.spend.summary(user));
         }
@@ -629,7 +821,22 @@ export function createApi(options: HttpOptions, auth: Auth) {
         }
 
         if (first === "approvals" && second !== undefined && method === "POST") {
-            const body = await readJson<{ allow?: boolean; values?: unknown }>(request);
+            const body = await readJson<{
+                allow?: boolean;
+                values?: unknown;
+                source?: unknown;
+                device?: unknown;
+            }>(request);
+
+            if (body.source === "push") {
+                auth.requirePushDevice(user, request, body.device);
+            } else if (
+                body.source !== "app" &&
+                parseCookies(request.headers.cookie)[authCookieName(app.basePath)]
+            ) {
+                // Older workers send only { allow }. Never mistake one for an in-app decision.
+                throw new HttpError(409, "Reload Pi Pocket to answer this approval.");
+            }
 
             // An id may hold a slash, which the path decoded into a part of its own: a codemode script's calls are
             // named `<call>/<n>`. `values` answer an ask's fields (`host.ask`), and go to the asker alone.
@@ -706,6 +913,7 @@ export function createApi(options: HttpOptions, auth: Auth) {
                 home: homedir(),
                 dirs: dirs.slice(0, 1000),
                 recent,
+                drives: await windowsDrives(),
             });
         }
 
@@ -727,6 +935,7 @@ export function createApi(options: HttpOptions, auth: Auth) {
                 pipCompactAt?: unknown;
                 subagentModels?: unknown;
                 limitWaitHours?: unknown;
+                classifierModel?: unknown;
             }>(request);
 
             // One at a time: a second that fails must not leave the first changed.
@@ -737,6 +946,7 @@ export function createApi(options: HttpOptions, auth: Auth) {
                     body.pipCompactAt,
                     body.subagentModels,
                     body.limitWaitHours,
+                    body.classifierModel,
                 ].filter((value) => value !== undefined).length > 1
             ) {
                 throw new HttpError(400, "Change one setting at a time.");
@@ -745,6 +955,11 @@ export function createApi(options: HttpOptions, auth: Auth) {
             // The models subagents may run on: the owner's (checked in `app.ts`).
             if (body.subagentModels !== undefined) {
                 await app.setSubagentModels(user, body.subagentModels);
+            }
+
+            // The classifier model modules share: the owner's (checked in `app.ts`). Null: none.
+            if (body.classifierModel !== undefined) {
+                await app.setClassifierModel(user, body.classifierModel);
             }
 
             if (body.pipCompactAt !== undefined) {
@@ -768,12 +983,41 @@ export function createApi(options: HttpOptions, auth: Auth) {
             return json(response, 200, { ok: true });
         }
 
+        // The classifier models the owner may choose, from providers they signed in to (plus installed Pulse Nano).
+        if (first === "classifier-models" && second === undefined && method === "GET") {
+            return json(response, 200, app.classifierModels(user));
+        }
+
+        // Optional local Pulse Nano classifier bundle status, on-demand download, and removal (owner-only).
+        if (first === "classifier" && second === "local") {
+            if (third === undefined && method === "GET") {
+                return json(response, 200, app.localClassifierStatus(user));
+            }
+
+            if (third === "setup" && parts[3] === undefined && method === "POST") {
+                return json(response, 200, await app.setupLocalClassifier(user));
+            }
+
+            if (third === undefined && method === "DELETE") {
+                return json(response, 200, await app.removeLocalClassifier(user));
+            }
+        }
+
         // One model allowed for subagents, or no longer: the rest stay as they are. The owner's (checked in `app.ts`).
         if (first === "subagent-models" && second === undefined && method === "POST") {
             const body = await readJson<{ model?: unknown; allowed?: unknown }>(request);
 
             return json(response, 200, {
                 subagentModels: await app.allowSubagentModel(user, body.model, body.allowed),
+            });
+        }
+
+        // Optional per-model auto-compaction context token threshold for ordinary sessions (owner-only).
+        if (first === "model-auto-compact" && second === undefined && method === "POST") {
+            const body = await readJson<{ model?: unknown; tokens?: unknown }>(request);
+
+            return json(response, 200, {
+                modelAutoCompactAt: await app.setModelAutoCompactAt(user, body.model, body.tokens),
             });
         }
 
@@ -998,6 +1242,16 @@ export function createApi(options: HttpOptions, auth: Auth) {
                 // Only this device can open a loopback link.
                 local: loopback && lan.length === 0 && tunnel === undefined,
                 ...(app.access === undefined ? {} : { access: app.access }),
+            });
+        }
+
+        // A one-time sign-in link for a window of the desktop app, which asks with the owner's token (docs/desktop-app.md).
+        if (first === "sign-in-link" && second === undefined && method === "POST") {
+            requireOwner(user);
+
+            return json(response, 200, {
+                path: app.url(`/login?once=${auth.createSignInLink()}`),
+                expiresInMs: SIGN_IN_LINK_MS,
             });
         }
 

@@ -17,15 +17,22 @@ import {
 } from "./browser.js";
 import { api, attempt, canSteer, notify, panelsBeside, store } from "./store.js";
 import { APPLE, dragWidth, html, Icon, Spinner } from "./ui.js";
+import { VIEWPORT_SIZES } from "./viewport-sizes.js";
 
 const WIDTH_KEY = "pocket.browserWidth";
+
+function sizePreset(id, icon, name) {
+    const { width, height } = VIEWPORT_SIZES[id];
+
+    return { id, icon, label: `${name} ${width}×${height}` };
+}
 
 /** Sizes the size button steps through. Fit makes the page the panel's size, as a browser window is. */
 const PRESETS = [
     { id: "fit", icon: "fit", label: "Fit the panel" },
-    { id: "desktop", icon: "monitor", label: "Desktop 1280×800" },
-    { id: "mobile", icon: "phone", label: "Phone 390×844" },
-    { id: "tablet", icon: "tablet", label: "Tablet 820×1180" },
+    sizePreset("desktop", "monitor", "Desktop"),
+    sizePreset("mobile", "phone", "Phone"),
+    sizePreset("tablet", "tablet", "Tablet"),
 ];
 
 /** The panel's own size as a viewport, pixel for pixel. */
@@ -492,6 +499,7 @@ function TypeBar({ send, onClose, input, shown }) {
         <input
             ref=${input}
             tabindex=${shown ? "0" : "-1"}
+            aria-label="Type into the page"
             placeholder="Type into the page…"
             autocapitalize="off"
             autocomplete="off"
@@ -503,6 +511,7 @@ function TypeBar({ send, onClose, input, shown }) {
         <button
             type="button"
             class="key"
+            aria-label="Enter"
             title="Enter"
             onClick=${() => send({ type: "key", key: "Enter" })}
         >
@@ -511,6 +520,7 @@ function TypeBar({ send, onClose, input, shown }) {
         <button
             type="button"
             class="key"
+            aria-label="Backspace"
             title="Backspace"
             onClick=${() => send({ type: "key", key: "Backspace" })}
         >
@@ -519,6 +529,7 @@ function TypeBar({ send, onClose, input, shown }) {
         <button
             type="button"
             class="key"
+            aria-label="Tab"
             title="Tab"
             onClick=${() => send({ type: "key", key: "Tab" })}
         >
@@ -597,9 +608,7 @@ function ConsolePane({ conversationId, logs, steer, onClose }) {
                 entries === null
                     ? html`<div class="muted small">Loading…</div>`
                     : entries.length === 0
-                      ? html`<div class="muted small">
-                          Nothing yet. Logs, errors, and failed loads show here.
-                      </div>`
+                      ? html`<div class="muted small">No console output yet.</div>`
                       : entries.map((entry) =>
                             entry.level === "nav"
                                 ? html`<div key=${entry.seq} class="console-nav">
@@ -639,7 +648,7 @@ function StartScreen({ steer }) {
     return html`<div class="browser-start">
         <h2>Browser</h2>
         <p>
-            ${steer ? "Type an address above, such as localhost:5173, or ask Pi to open one." : "Nothing is open yet. Pi, or someone who can steer, opens pages here."}
+            ${steer ? "Enter an address above or ask Pi to open a page." : "Nothing open yet. Someone who can steer can open a page."}
         </p>
         ${owner && servers === null && html`<${Spinner} label="Looking for servers" />`}
         ${
@@ -696,7 +705,7 @@ function ResizeEdge() {
         class="resize-handle browser-resize"
         role="separator"
         aria-orientation="vertical"
-        title="Drag to resize"
+        title="Drag to resize · double-click to reset"
         onPointerDown=${start}
         onDblClick=${reset}
     ></div>`;
@@ -791,6 +800,10 @@ export function BrowserPanel({ leaving = false }) {
     // A size that is no preset is a fitted (or Pi's own) one.
     const preset = PRESETS.find((each) => each.id === (state?.preset ?? "fit"));
     const nextPreset = PRESETS[(PRESETS.indexOf(preset) + 1) % PRESETS.length];
+    const sizeLabel =
+        preset.id === "fit" && state?.viewport?.width && state?.viewport?.height
+            ? `${state.viewport.width}×${state.viewport.height}`
+            : preset.label;
 
     const resize = () => {
         const viewport =
@@ -867,7 +880,7 @@ export function BrowserPanel({ leaving = false }) {
         stage = html`<div class="browser-note">
             <${Icon} name="globe" size=${28} />
             <p>
-                No browser was found on the machine Pi Pocket runs on. Install Chromium or Google Chrome there (or set <code>PI_POCKET_BROWSER</code> to a browser's path), then restart Pi Pocket.
+                No browser found on the server. Install Chromium or Chrome (or set <code>PI_POCKET_BROWSER</code>), then restart.
             </p>
         </div>`;
     } else if (!open && why) {
@@ -960,6 +973,7 @@ export function BrowserPanel({ leaving = false }) {
             <form class="browser-address" onSubmit=${go}>
                 ${open && !blank && html`<span class="browser-live" aria-hidden="true"></span>`}
                 <input
+                    aria-label="Address"
                     value=${address ?? displayUrl(state?.url)}
                     placeholder=${steer ? "Address, such as localhost:5173" : ""}
                     title=${state?.title || state?.url || ""}
@@ -986,8 +1000,8 @@ export function BrowserPanel({ leaving = false }) {
             </form>
             <button
                 class="icon-button"
-                aria-label=${`Size: ${preset.id === "fit" ? `${state?.viewport?.width ?? ""}×${state?.viewport?.height ?? ""}` : preset.label}. Switch to ${nextPreset.label}`}
-                title=${`${preset.id === "fit" ? `${state?.viewport?.width}×${state?.viewport?.height}` : preset.label} · next: ${nextPreset.label}`}
+                aria-label=${`Size: ${sizeLabel}. Switch to ${nextPreset.label}`}
+                title=${`${sizeLabel} · next: ${nextPreset.label}`}
                 disabled=${!steer || !open}
                 onClick=${resize}
             >
@@ -1066,7 +1080,7 @@ export function BrowserPanel({ leaving = false }) {
             !steer &&
             open &&
             html`<div class="browser-foot muted small">
-                ${canSteer() ? "Take turns is on: the driver uses the page." : "You can watch; people who can steer use the page."}
+                ${canSteer() ? "View only — the driver controls the browser." : "View only."}
             </div>`
         }
     </section>`;

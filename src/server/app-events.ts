@@ -1,6 +1,6 @@
 /**
- * What happens in the app, for extensions (`host.on`, since 0.22.0, experimental): sessions made, renamed, and
- * archived, messages people send to Pi, and runs that start and end. Each comes after its commit, so what it names is
+ * What happens in the app, for extensions (`host.on`, since 0.22.0, experimental): sessions made, renamed, archived,
+ * and removed, messages people send to Pi, and runs that start and end. Each comes after its commit, so what it names is
  * stored. PiP's conversations are private and send none.
  *
  * A listener runs after the change, never in its way: one that throws or rejects is logged, and the others run.
@@ -18,6 +18,8 @@ export interface AppEvents {
     };
     "session.renamed": { conversationId: number; title: string };
     "session.archived": { conversationId: number; archived: boolean };
+    /** The owner removed an archived session from the app (since 0.30.0): its id is never shown again. */
+    "session.removed": { conversationId: number };
     /**
      * A person sent Pi a message (also a steer or a queued one): who, and its words as stored (hidden values hidden,
      * attachments left out). `via` names what sent it for them: PiP, a schedule, a webhook.
@@ -34,13 +36,21 @@ export interface AppEvents {
     /**
      * Pi stopped working. `outcome` is `done` when the run finished, `failed` when it gave up (a model error, no model,
      * or a broken run), or `aborted` when it was stopped. `failure` is why, the same short line the session list shows,
-     * and only when `outcome` is `failed`. A session's failure stands until a later run starts.
+     * and only when `outcome` is `failed`. A session's failure stands until a later run starts. `stop` is why it was
+     * stopped, when Pi Pocket knows (since 0.33.0): a person's Stop, its lead, a spend limit, an Interrupt, lost
+     * access, or the stall watch.
      */
     "run.ended": {
         conversationId: number;
         session: number;
         outcome: "done" | "failed" | "aborted";
         failure?: string;
+        stop?: {
+            by: "person" | "lead" | "spend" | "interrupt" | "access" | "deadline";
+            who?: string;
+            note?: string;
+            at: number;
+        };
     };
 }
 
@@ -50,6 +60,7 @@ export const APP_EVENTS: readonly AppEventName[] = [
     "session.created",
     "session.renamed",
     "session.archived",
+    "session.removed",
     "message.sent",
     "run.started",
     "run.ended",

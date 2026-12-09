@@ -1,8 +1,11 @@
 /** Files for the relay: what Pi sends is read from its session's folder only, and what it fetches is kept there. */
-import { constants } from "node:fs";
-import { open, realpath } from "node:fs/promises";
-import { basename, extname, relative, resolve, sep } from "node:path";
+import { randomUUID } from "node:crypto";
+import { renameSync } from "node:fs";
+import { open, realpath, unlink } from "node:fs/promises";
+import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
+import { openNoFollow } from "../../no-follow.ts";
 import { workspaceScheme } from "../../paths.ts";
+import { isEnvFile } from "../../secrets.ts";
 import type { RelayOutFile } from "./types.ts";
 
 /** What one reply sends in all, whatever the connector's caps: the relay holds it in memory while it sends. */
@@ -57,6 +60,33 @@ export async function folderOf(cwd: string | undefined): Promise<string> {
     return realpath(cwd);
 }
 
+/** Stage bytes privately. A route change cannot interleave between the last check and publication. */
+export async function publishFetchedFile(
+    path: string,
+    data: Uint8Array,
+    checkCurrent: () => void,
+): Promise<void> {
+    checkCurrent();
+    const temporary = join(dirname(path), `.${randomUUID()}.tmp`);
+    const handle = await open(temporary, "wx", 0o600);
+
+    try {
+        try {
+            checkCurrent();
+            await handle.writeFile(data);
+        } finally {
+            await handle.close();
+        }
+
+        checkCurrent();
+        renameSync(temporary, path);
+    } catch (error) {
+        await unlink(temporary).catch(() => {});
+
+        throw error;
+    }
+}
+
 /** Pi's paths, read with every check: in the session's folder (links too), not hidden, not the server's data. */
 export async function readFiles(
     cwd: string | undefined,
@@ -103,7 +133,13 @@ export async function readFiles(
             );
         }
 
-        const handle = await open(real, constants.O_RDONLY | constants.O_NOFOLLOW);
+        if (isEnvFile(basename(real))) {
+            throw new Error(
+                `${shown} is a file of variables, which can hold secrets: the relay does not send it. Nothing was sent.`,
+            );
+        }
+
+        const handle = await openNoFollow(real);
 
         try {
             const stat = await handle.stat();

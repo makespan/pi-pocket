@@ -4,6 +4,9 @@ import { createHash } from "node:crypto";
 import { closeSync, createReadStream, openSync, readFileSync, readSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { extname, join, posix } from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { type ReadableFile, withUploadBytes } from "../upload-content.ts";
 import { APP_ROOT, modulesWith } from "../config.ts";
 import { HttpError } from "../errors.ts";
 import {
@@ -287,7 +290,7 @@ export function serveApp(
         );
     }
 
-    // Who is signed in and which build this is, for the device cache's check (`usable` in store.js) before `/api/me`.
+    // Who is signed in and which build this is, for the device cache's check (`usable` in view-cache.js) before `/api/me`.
     // JSON in a script the policy allows by hash: a name or a title cannot close the tag.
     if (facts !== undefined) {
         const json = JSON.stringify(facts).replace(/</g, "\\u003c");
@@ -353,6 +356,14 @@ export function serveManifest(
 
     for (const icon of manifest.icons) {
         icon.src = appPath(basePath, icon.src);
+    }
+
+    for (const shortcut of manifest.shortcuts ?? []) {
+        shortcut.url = appPath(basePath, shortcut.url);
+
+        for (const icon of shortcut.icons ?? []) {
+            icon.src = appPath(basePath, icon.src);
+        }
     }
 
     send(response, 200, JSON.stringify(manifest), "application/manifest+json", {
@@ -435,9 +446,35 @@ export async function serveFile(
 }
 
 /** An image file from this machine, for `![alt](path)` in replies and for uploaded attachments. */
-export function serveImage(request: IncomingMessage, response: ServerResponse, file: string): void {
-    if (!IMAGE_EXTENSIONS.has(extname(file).toLowerCase())) {
+export function serveImage(
+    request: IncomingMessage,
+    response: ServerResponse,
+    file: ReadableFile,
+): void | Promise<void> {
+    if (!IMAGE_EXTENSIONS.has(extname(typeof file === "string" ? file : file.path).toLowerCase())) {
         throw new HttpError(415, "Only image files can be shown");
+    }
+
+    if (typeof file !== "string") {
+        if (file.content.size > MAX_IMAGE_FILE) {
+            throw new HttpError(413, "Image too large to show");
+        }
+
+        return withUploadBytes(file, async (bytes) => {
+            const type = sniffImage(bytes.subarray(0, 1024));
+
+            if (!type) {
+                throw new HttpError(415, "That file is not an image");
+            }
+
+            response.writeHead(200, {
+                "content-type": type,
+                "content-length": bytes.length,
+                "cache-control": "private, no-store",
+                "content-security-policy": IMAGE_CSP,
+            });
+            await pipeline(Readable.from([bytes]), response);
+        });
     }
 
     let size: number;

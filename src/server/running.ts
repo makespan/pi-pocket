@@ -6,6 +6,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type ConversationId, LiveDoc, type TaskGraphNode } from "@earendil-works/pi-durable";
 import type { PocketApp } from "./app.ts";
 import type { User } from "./config.ts";
+import { UPLOAD_INPUT } from "./entry-format.ts";
 import { projectEntry } from "./projection.ts";
 import { FollowsDoc, RepoWatchesDoc, ScheduleDoc, SubagentsDoc, WatchDoc } from "./docs.ts";
 import { COMMAND_TASK } from "./extension-commands.ts";
@@ -30,6 +31,10 @@ export type RunningTask = {
     since?: number;
     /** Since when its subagent made no progress, once its stall watch told the parent (`extensions/subagents.ts`). */
     stalled?: number;
+    /** A heavy background task: it takes one of the machine's heavy turns, or waits for one (`status` is `queued`). */
+    heavy?: true;
+    /** For a heavy task that waits: the oldest one that has a turn now, by its session's title when this person may see it. */
+    waitsFor?: { title?: string; since: number };
 };
 
 export type RunningSession = {
@@ -47,9 +52,21 @@ export type BoardSession = RunningSession & {
     /** What Pi spent in it, its subagents included. */
     spent: number;
     /** The oldest call waiting for approval there, as the session list shows it. */
-    approval?: { tool: string; subject: string; since: number };
+    approval?: {
+        tool: string;
+        subject: string;
+        since: number;
+        approvalConversationId: number;
+        subagent?: string;
+    };
     /** The last message sent to it, which its run works on: who sent it, when, and its text, cut at `PROMPT_CHARS`. */
     prompt?: BoardPrompt;
+    /** The session that started it, as the session list shows it: the board shows a team under its lead. */
+    lead?: number;
+    /** When its run started, while it works: from its first entry, so a restart keeps it. */
+    runAt?: number;
+    /** The oldest card Pi waits on there, as the session list shows it: it needs a person. */
+    card?: { title: string; at: number; conversationId: number };
 };
 
 export type BoardPrompt = { text: string; from?: string; at?: number };
@@ -140,7 +157,11 @@ async function describeTask(
     app: PocketApp,
     node: TaskGraphNode,
     user: User,
-): Promise<Pick<RunningTask, "label" | "scheduleId"> | undefined> {
+): Promise<
+    | (Partial<Pick<RunningTask, "status" | "heavy" | "waitsFor">> &
+          Pick<RunningTask, "label" | "scheduleId">)
+    | undefined
+> {
     const id = node.conversationId;
 
     switch (node.kind) {
@@ -213,12 +234,25 @@ async function describeTask(
         case "pocket.background": {
             const item = await app.background.byTask(id, String(node.id));
 
-            return {
-                label:
-                    item === undefined
-                        ? "running a command in the background"
-                        : `running in the background: ${app.background.describe(id, item)}`,
-            };
+            if (item === undefined) {
+                return { label: "running a command in the background" };
+            }
+
+            const label = `running in the background: ${app.background.describe(id, item)}`;
+
+            // A heavy task waits for a turn: it says so, and for whose task, as the start's result does.
+            if (item.queued === true) {
+                const first = (await app.background.heavyTurns(id, user.id))[0];
+
+                return {
+                    label,
+                    status: "queued",
+                    heavy: true,
+                    ...(first === undefined ? {} : { waitsFor: first }),
+                };
+            }
+
+            return app.background.holdsTurn(id, item) ? { label, heavy: true } : { label };
         }
 
         case "pocket.shell": {
@@ -272,7 +306,11 @@ async function describeTask(
 }
 
 /** The sessions this person can see that have something at work, busiest first. */
-export async function runningNow(app: PocketApp, user: User): Promise<RunningSession[]> {
+export async function runningNow(
+    app: PocketApp,
+    user: User,
+    prefetched?: TaskGraphNode[],
+): Promise<RunningSession[]> {
     const sessions = new Map<ConversationId, RunningSession>();
 
     const session = async (conversationId: ConversationId): Promise<RunningSession> => {
@@ -297,7 +335,7 @@ export async function runningNow(app: PocketApp, user: User): Promise<RunningSes
         return entry;
     };
 
-    const nodes = await liveTasks(app);
+    const nodes = prefetched ?? (await liveTasks(app));
     const since = seenSince(nodes, Date.now());
 
     for (const node of nodes) {
@@ -312,15 +350,9 @@ export async function runningNow(app: PocketApp, user: User): Promise<RunningSes
             continue;
         }
 
-        const parent = app.parentOf(node.conversationId);
-        const found =
-            parent === undefined
-                ? undefined
-                : Object.entries(
-                      (await app.harness.snapshot(SubagentsDoc, parent, context))?.agents ?? {},
-                  ).find(([, record]) => record.conversationId === node.conversationId);
-        const subagent = found?.[0];
-        const stall = found?.[1].stall;
+        const found = app.subagentInfo(node.conversationId);
+        const subagent = found?.name;
+        const stall = found?.stall;
         const stalled =
             stall?.told === true && (node.kind === "pi.tool" || node.kind === "pi.generation")
                 ? stall.since
@@ -329,6 +361,7 @@ export async function runningNow(app: PocketApp, user: User): Promise<RunningSes
         (await session(node.conversationId)).tasks.push({
             id: Number(node.id),
             kind: node.kind,
+            // A heavy background task that waits for its turn says `queued` (`describeTask`).
             status: node.state.status,
             conversationId: Number(node.conversationId),
             since: since.get(String(node.id)) ?? Date.now(),
@@ -386,7 +419,7 @@ async function lastPrompt(app: PocketApp, id: ConversationId): Promise<BoardProm
                 break;
             }
 
-            if (entry.kind !== "pi.user") {
+            if (entry.kind !== "pi.user" && entry.kind !== UPLOAD_INPUT) {
                 continue;
             }
 
@@ -456,9 +489,19 @@ function upcomingOf(id: string, next: number, every: Repeat | undefined, zone: s
  * scheduled message this person may see, soonest first, with its next times and whether it is held.
  */
 export async function runningBoard(app: PocketApp, user: User): Promise<RunningBoard> {
-    const running = await runningNow(app, user);
+    const nodes = await liveTasks(app);
+    const running = await runningNow(app, user, nodes);
     const listed = new Map(app.sessions(user).map((session) => [session.id, session]));
-    const oldest = new Map<number, { tool: string; subject: string; since: number }>();
+    const oldest = new Map<
+        number,
+        {
+            tool: string;
+            subject: string;
+            since: number;
+            approvalConversationId: number;
+            subagent?: string;
+        }
+    >();
 
     for (const approval of app.approvals.all()) {
         if (!app.canSee(user, approval.conversationId)) {
@@ -469,17 +512,23 @@ export async function runningBoard(app: PocketApp, user: User): Promise<RunningB
         const kept = oldest.get(root);
 
         if (kept === undefined || approval.createdAt < kept.since) {
+            const subagent = app.subagentInfo(approval.conversationId)?.name;
+
             oldest.set(root, {
                 tool: approval.tool,
                 subject: approval.subject.slice(0, 200),
                 since: approval.createdAt,
+                approvalConversationId: Number(approval.conversationId),
+                ...(subagent === undefined ? {} : { subagent }),
             });
         }
     }
 
     // Sessions no longer at work keep no last message.
+    const runningIds = new Set(running.map((session) => session.id));
+
     for (const id of promptKept.keys()) {
-        if (!running.some((session) => session.id === id)) {
+        if (!runningIds.has(id)) {
             promptKept.delete(id);
         }
     }
@@ -489,6 +538,7 @@ export async function runningBoard(app: PocketApp, user: User): Promise<RunningB
             lastPrompt(app, session.id as unknown as ConversationId).catch(() => undefined),
         ),
     );
+    const spentBySession = app.spend.spentBySession();
 
     const sessions: BoardSession[] = running.map((session, index) => {
         const meta = listed.get(session.id);
@@ -496,22 +546,27 @@ export async function runningBoard(app: PocketApp, user: User): Promise<RunningB
         const pip = app.sessionMeta(id)?.pip !== undefined;
         const approval = oldest.get(session.id);
         const prompt = prompts[index];
+        // Only a lead this person may see (the session list hides one they may not).
+        const lead = meta?.linkedFrom?.id;
 
         return {
             ...session,
             ...(pip ? { title: "PiP" } : {}),
             ...(meta?.cwd === undefined ? {} : { cwd: meta.cwd }),
             ...(meta?.model === undefined ? {} : { model: meta.model }),
-            spent: app.spend.sessionSpent(id),
+            spent: spentBySession.get(id) ?? 0,
             ...(approval === undefined ? {} : { approval }),
             ...(prompt === undefined ? {} : { prompt }),
+            ...(lead === undefined ? {} : { lead }),
+            ...(meta?.runAt === undefined ? {} : { runAt: meta.runAt }),
+            ...(meta?.card === undefined ? {} : { card: meta.card }),
         };
     });
 
     const schedules: BoardSchedule[] = [];
     // Every schedule is a live `pocket.schedule` task in its session: only those sessions are read.
     const scheduled = new Set(
-        (await liveTasks(app))
+        nodes
             .filter((node) => node.kind === "pocket.schedule")
             .map((node) => String(node.conversationId)),
     );

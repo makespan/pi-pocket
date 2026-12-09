@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { keyOf, readCapped } from "./rss.ts";
+import { keyOf, readCapped, retryAfterOf } from "./rss.ts";
 import {
     RelayError,
     type RelayConnector,
@@ -22,15 +22,14 @@ const fields: readonly RelayField[] = [
         type: "text",
         required: true,
         placeholder: "https://example.com/api/messages",
-        description: "The address to poll. It must answer with JSON.",
+        description: "Must return JSON.",
     },
     {
         name: "headers",
         label: "Headers",
         type: "secret",
         multiline: true,
-        description:
-            "One Name: value on each line, for example Authorization: Bearer … . Sent with every poll.",
+        description: "One Name: value per line, sent on every poll.",
     },
     {
         name: "interval",
@@ -45,61 +44,58 @@ const fields: readonly RelayField[] = [
         label: "Items path",
         type: "text",
         placeholder: "data.messages",
-        description:
-            "Dot path to the list in the answer. Leave empty when the answer is the list. The list must run oldest first: the connector delivers new items in the order the API lists them.",
+        description: "Dot path to an oldest-first array (empty if root is the array).",
     },
     {
         name: "idField",
         label: "Id field",
         type: "text",
         default: "id",
-        description: "Dot path in an item to its unique id.",
+        description: "Dot path to each item's unique ID.",
     },
     {
         name: "authorIdField",
         label: "Author id field",
         type: "text",
-        description: "Optional. Dot path in an item to the author's id.",
+        description: "Dot path for rate limits only (not authentication).",
     },
     {
         name: "authorNameField",
         label: "Author name field",
         type: "text",
-        description: "Optional. Dot path in an item to the author's name.",
     },
     {
         name: "channelField",
         label: "Channel field",
         type: "text",
-        description: "Optional. Dot path in an item to the channel a reply goes to.",
+        description: "Dot path to the reply channel.",
     },
     {
         name: "textTemplate",
         label: "Text template",
         type: "text",
         default: "{{text}}",
-        description: "The text of an event. {{a.b}} is replaced with that dot path of the item.",
+        description: "Supports {{dot.path}} placeholders.",
     },
     {
         name: "cursorParam",
         label: "Cursor parameter",
         type: "text",
         description:
-            "Optional. The query parameter that carries the cursor. Use it with the cursor field. Without both, the connector watches the newest 500 items and remembers the ids it has seen (up to 2,000).",
+            "Query param for pagination (pair with Cursor field; otherwise tracks up to 2,000 seen IDs).",
     },
     {
         name: "cursorField",
         label: "Cursor field",
         type: "text",
-        description:
-            "Optional. Dot path in an item. The last item's value is sent as the cursor parameter on the next poll.",
+        description: "Dot path on the last item sent as the next cursor.",
     },
     {
         name: "replyUrl",
         label: "Reply address",
         type: "text",
         description:
-            "Optional. Where a reply goes. {{channel}}, {{thread}} and {{replyTo}} are filled in, URL-encoded. Without it, this connector cannot reply.",
+            "Supports {{channel}}, {{thread}}, {{replyTo}} (URL-encoded). Empty disables replies.",
     },
     {
         name: "replyMethod",
@@ -116,7 +112,7 @@ const fields: readonly RelayField[] = [
         label: "Reply headers",
         type: "secret",
         multiline: true,
-        description: "One Name: value on each line, sent with a reply.",
+        description: "One Name: value per line.",
     },
     {
         name: "replyBody",
@@ -231,19 +227,6 @@ function checkUrl(value: string, label: string): string | undefined {
     return undefined;
 }
 
-function retryAfterOf(response: Response): number {
-    const header = response.headers.get("retry-after");
-    const seconds = header === null ? NaN : Number(header);
-
-    if (Number.isFinite(seconds)) {
-        return Math.max(1, seconds) * 1000;
-    }
-
-    const date = header === null ? NaN : Date.parse(header);
-
-    return Number.isFinite(date) ? Math.max(1000, date - Date.now()) : 60_000;
-}
-
 // The message never holds a header value or the address.
 function failOn(response: Response, what: string): never {
     if (response.status === 401 || response.status === 403) {
@@ -274,6 +257,8 @@ async function fetchSameOrigin(
     let next = init;
 
     for (let hops = 0; ; hops += 1) {
+        signal.throwIfAborted();
+
         const response = await fetch(target, { ...next, redirect: "manual", signal });
         const location = response.headers.get("location");
 
@@ -383,7 +368,7 @@ function check(values: RelayValues): string | undefined {
     return undefined;
 }
 
-function toEvent(item: unknown, values: RelayValues, url: string): RelayEvent | undefined {
+export function toEvent(item: unknown, values: RelayValues, url: string): RelayEvent {
     const idField = text(values, "idField") || "id";
     const rawId = pick(item, idField);
     const id =
@@ -405,7 +390,7 @@ function toEvent(item: unknown, values: RelayValues, url: string): RelayEvent | 
     return {
         id,
         text: body,
-        author: { id: authorId || authorName || host, name: authorName || authorId || host },
+        author: { id: authorId || host, name: authorName || authorId || host },
         ...(channel === "" ? {} : { channel }),
     };
 }
@@ -442,6 +427,9 @@ async function poll(context: RelayContext): Promise<void> {
     }
 
     const raw = await readCapped(response);
+
+    context.signal.throwIfAborted();
+
     let data: unknown;
 
     try {
@@ -462,17 +450,14 @@ async function poll(context: RelayContext): Promise<void> {
     const nextCursor = lastCursor === "" ? cursor : lastCursor;
     // The list runs oldest first: without a cursor, the newest MAX_ITEMS are the ones to watch.
     const list = useCursor ? whole : whole.slice(-MAX_ITEMS);
-    const events = list.flatMap((item) => {
-        const event = toEvent(item, values, base);
-
-        return event === undefined ? [] : [event];
-    });
+    const events = list.map((item) => toEvent(item, values, base));
 
     if (useCursor) {
         if (!baseline && events.length > 0) {
             await context.emit(events);
         }
 
+        context.signal.throwIfAborted();
         context.save({ started: true, cursor: nextCursor });
 
         return;
@@ -495,6 +480,7 @@ async function poll(context: RelayContext): Promise<void> {
 
     const current = new Set(events.map((event) => keyOf(event.id)).reverse());
 
+    context.signal.throwIfAborted();
     context.save({
         started: true,
         seen: [...current, ...seen.filter((key) => !current.has(key))].slice(0, SEEN_LIMIT),
@@ -548,8 +534,12 @@ async function reply(
     try {
         const id = pick(JSON.parse(await readCapped(response)), "id");
 
+        context.signal.throwIfAborted();
+
         return typeof id === "string" || typeof id === "number" ? { id: String(id) } : undefined;
     } catch {
+        context.signal.throwIfAborted();
+
         return undefined;
     }
 }
@@ -557,7 +547,7 @@ async function reply(
 const connector: RelayConnector = {
     kind: "http",
     label: "HTTP (JSON)",
-    description: "Polls any JSON address for new items, and can send a reply with a request.",
+    description: "Polls any JSON endpoint and optionally posts replies.",
     shape: "poll",
     authorLimit: "authorIdField",
     interval: 60,

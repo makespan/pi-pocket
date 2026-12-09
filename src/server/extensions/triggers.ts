@@ -4,18 +4,20 @@
  * webhooks turn posts from other services into messages to a session or to PiP. While this is off, watches wait and
  * webhooks answer 503.
  */
-import { obj, opt, str, union } from "@earendil-works/pi-schema";
+import { bool, obj, opt, str, union } from "@earendil-works/pi-schema";
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import type { PrWatch } from "../docs.ts";
-import { quoted } from "../fence.ts";
 import type { PocketHost } from "../host.ts";
 import { endedText, MAX_SENT, TRIGGERS_EXTENSION, WATCH_VIA } from "../watches.ts";
 import { literal } from "../tool-schema.ts";
 
 const reply = (text: string) => ({ output: [{ type: "text" as const, text }] });
 
-/** A watch in a line, as Pi reads it: a note with no failed look says why it waits. */
-export function describeWatch(watch: PrWatch): string {
+/**
+ * A watch in a line, as Pi reads it: a note with no failed look says why it waits. The title is anyone's: `quoted`
+ * (`host.text.quoted`) marks it as data.
+ */
+export function describeWatch(watch: PrWatch, quoted: PocketHost["text"]["quoted"]): string {
     const head = `PR #${watch.number} ${quoted(watch.title)} (${watch.url})`;
 
     if (watch.status !== "watching") {
@@ -38,6 +40,7 @@ export function describeWatch(watch: PrWatch): string {
 }
 
 export default function createTriggers(host: PocketHost) {
+    const { quoted } = host.text;
     const watchPr = defineTool({
         name: "watch_pr",
         description:
@@ -52,6 +55,12 @@ export default function createTriggers(host: PocketHost) {
                             "start: the PR's number, address, or owner/name#12; default the current branch's",
                     }),
                 ),
+                once: opt(
+                    bool({
+                        description:
+                            "start: stop automatically after the first wake (for a single bot/reviewer reply)",
+                    }),
+                ),
             },
             { open: true },
         ),
@@ -63,7 +72,9 @@ export default function createTriggers(host: PocketHost) {
                 const watch = await host.watches.get(api.conversationId);
 
                 return reply(
-                    watch === undefined ? "No pull request is watched here." : describeWatch(watch),
+                    watch === undefined
+                        ? "No pull request is watched here."
+                        : describeWatch(watch, quoted),
                 );
             }
 
@@ -84,11 +95,12 @@ export default function createTriggers(host: PocketHost) {
                     ...(args.pr === undefined ? {} : { pr: args.pr }),
                     byPi: true,
                     key: `${String(api.taskId)}:${api.callId}`,
+                    ...(args.once === true ? { once: true } : {}),
                 },
             );
 
             return reply(
-                `Watching PR #${watch.number} ${quoted(watch.title)}. Messages come when its checks fail, it has conflicts, or reviewers comment; it stops when the PR is merged or closed.`,
+                `Watching PR #${watch.number} ${quoted(watch.title)}. Messages come when its checks fail, it has conflicts, or reviewers comment; ${watch.max === 1 ? "it stops after waking you once." : "it stops when the PR is merged or closed."}`,
             );
         },
     });

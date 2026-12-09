@@ -1,8 +1,8 @@
 /** The launcher's command line: its options, from arguments and the environment, and its help. */
 import { parseBasePath } from "../base-path.ts";
-import { parseSocketPath, socketArgument } from "../socket-path.ts";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { parseSocketPath, socketArgument } from "../server/socket-path.ts";
 import { ACCESS_MODES, type AccessMode, isAccessMode } from "./access.ts";
 import { restoreTerminal } from "./term.ts";
 
@@ -28,6 +28,9 @@ Usage: pi-pocket [options]
       --socket PATH   Listen on this Unix socket for a gateway, instead of an address or an access mode.
                       An administrator makes its folder, writable by no other user (docs/hosted-instances.md)
       --rotate-token  Replace the owner sign-in link, signing out the devices that used it
+      --desktop       For the desktop app: this device only (unless --access says otherwise), no menu,
+                      no keys, no sign-in link or QR code, and it stops when its input closes. The
+                      access choice is not saved
   -h, --help          Show this help
 
 Environment: PI_POCKET_ACCESS, PI_POCKET_PORT, PI_POCKET_DIR, PI_POCKET_HOST, PI_POCKET_SOCKET, PI_POCKET_BASE_PATH,
@@ -44,6 +47,7 @@ export interface Options {
     cwd: string;
     data: string;
     rotateToken: boolean;
+    desktop: boolean;
 }
 
 export function parseArgs(argv: string[]): Options {
@@ -58,7 +62,11 @@ export function parseArgs(argv: string[]): Options {
         cwd: process.cwd(),
         data: resolve(process.env.PI_POCKET_DIR ?? join(homedir(), ".pi-pocket")),
         rotateToken: false,
+        desktop: false,
     };
+    let accessGiven = false;
+    let hostGiven = false;
+    let socketGiven = false;
     /** Flags that choose a TCP address, which a Unix socket replaces. */
     const tcpFlags: string[] = [];
 
@@ -82,17 +90,21 @@ export function parseArgs(argv: string[]): Options {
                 fail(`--access must be one of: ${ACCESS_MODES.join(", ")}`);
             }
 
+            accessGiven = true;
             options.access = mode as AccessMode;
             tcpFlags.push(arg);
         } else if (arg === "--yes" || arg === "-y") {
             options.yes = true;
         } else if (arg === "--host") {
+            hostGiven = true;
             options.host = value();
             tcpFlags.push(arg);
         } else if (arg === "--port" || arg === "-p") {
             options.port = Number(value());
             tcpFlags.push(arg);
         } else if (arg === "--socket") {
+            socketGiven = true;
+
             try {
                 options.socket = socketArgument(value());
             } catch (error) {
@@ -106,6 +118,8 @@ export function parseArgs(argv: string[]): Options {
             options.data = resolve(value());
         } else if (arg === "--rotate-token") {
             options.rotateToken = true;
+        } else if (arg === "--desktop") {
+            options.desktop = true;
         } else if (arg === "--help" || arg === "-h") {
             console.log(HELP);
             process.exit(0);
@@ -114,12 +128,20 @@ export function parseArgs(argv: string[]): Options {
         }
     }
 
-    if (!Number.isInteger(options.port) || options.port <= 0 || options.port > 65535) {
-        fail("--port must be a port number");
+    if (options.desktop) {
+        if (socketGiven) {
+            fail("--desktop cannot be combined with --socket: the app window needs an address");
+        }
+
+        // The app window is on this machine: it shares nothing with other devices unless its own arguments say so. The
+        // environment of a login shell (PI_POCKET_ACCESS, PI_POCKET_HOST, PI_POCKET_SOCKET) does not count.
+        options.yes = true;
+        options.access = accessGiven ? options.access : "local";
+        options.host = hostGiven ? options.host : undefined;
+        options.socket = undefined;
     }
 
     try {
-        options.basePath = parseBasePath(options.basePath);
         options.socket = parseSocketPath(options.socket);
     } catch (error) {
         fail((error as Error).message);
@@ -127,6 +149,19 @@ export function parseArgs(argv: string[]): Options {
 
     if (options.socket !== undefined && tcpFlags.length > 0) {
         fail(`--socket cannot be combined with ${tcpFlags[0]}`);
+    }
+
+    if (
+        options.socket === undefined &&
+        (!Number.isInteger(options.port) || options.port <= 0 || options.port > 65535)
+    ) {
+        fail("--port must be a port number");
+    }
+
+    try {
+        options.basePath = parseBasePath(options.basePath);
+    } catch (error) {
+        fail((error as Error).message);
     }
 
     return options;

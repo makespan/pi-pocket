@@ -8,11 +8,12 @@
  *   internals: no script to run in it, and a `fill` for a person's value that core never shows.
  */
 import type { Context } from "@earendil-works/chord/context";
+import { defineDoc } from "@earendil-works/pi-durable";
+import type { PocketApp } from "./app.ts";
 import type { Browsers } from "./browser.ts";
 import type { BrowserPage, Target } from "./browser/page.ts";
 import { normalizeUrl } from "./browser/urls.ts";
 import type {
-    Approvals,
     AskAnswer,
     AskChoice,
     AskField,
@@ -60,10 +61,20 @@ function choicesOf(given: unknown): AskChoice[] {
     return choices;
 }
 
+/** One person per asking task. The document retires with the task; answers never enter it. */
+const AskRequester = defineDoc<{ by?: string | null; at?: number }>({
+    kind: "pocket.ask-requester",
+    version: 1,
+    scope: "task",
+    initial: () => ({}),
+    checkpointWhen: () => false,
+});
+
 export async function ask(
-    approvals: Approvals,
+    app: PocketApp,
     request: AskRequest,
     context: Context,
+    restoredThrough: number,
 ): Promise<AskAnswer> {
     const { conversationId, id, taskId, callId } = request ?? ({} as AskRequest);
 
@@ -132,7 +143,36 @@ export async function ask(
                 ? "Done"
                 : "Send"
             : line(request.submit, "submit", 30);
-    const answer = await approvals.request(
+    const candidate = app.attribution.requesterOf(conversationId);
+    const pinned = await app.harness.commit(async (tx) => {
+        const task = await tx.task(taskId);
+
+        if (task?.conversationId !== conversationId || task.state.status === "terminal") {
+            return null;
+        }
+
+        const pin = await tx.doc(AskRequester, taskId);
+
+        if (pin.by === undefined) {
+            // A pre-upgrade task has no recorded asker. Do not borrow today's requester after restart.
+            pin.by = Number(taskId) > restoredThrough ? (candidate ?? null) : null;
+        }
+
+        pin.at ??= Date.now();
+
+        return { by: pin.by, at: pin.at };
+    }, context);
+
+    if (
+        pinned === null ||
+        pinned.by === null ||
+        app.attribution.requesterOf(conversationId) !== pinned.by ||
+        !app.steeringUser(conversationId, pinned.by)
+    ) {
+        return { answered: false, by: "Pi Pocket" };
+    }
+
+    const answer = await app.approvals.request(
         {
             id,
             conversationId,
@@ -146,7 +186,7 @@ export async function ask(
                     .filter((field) => field.choices !== undefined)
                     .map((field) => field.label)
                     .join(" · "),
-            createdAt: Date.now(),
+            createdAt: pinned.at,
             form: { title, ...(text ? { text } : {}), fields, submit },
         },
         context,

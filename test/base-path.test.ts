@@ -1,4 +1,5 @@
 // Mount routing and generated addresses, with root and two independent instances behind one prefix-preserving proxy.
+import { auditBrowserSource, browserSources, unmountedBrowserSource } from "./base-path-source.ts";
 import {
     cleanUp,
     context,
@@ -32,6 +33,53 @@ import { findBrowser } from "../src/server/browser/discovery.ts";
 import { createHandler } from "../src/server/http.ts";
 import createArtifacts from "../src/server/extensions/artifacts.ts";
 import type { PocketHost } from "../src/server/host.ts";
+
+test("browser sources scope app addresses and storage to their mount", () => {
+    const findings = browserSources(join(import.meta.dirname, "..")).flatMap(({ file, text }) =>
+        unmountedBrowserSource(file, text),
+    );
+
+    assert.deepEqual(findings, [], JSON.stringify(findings, null, 2));
+});
+
+test("the source audit detects moved URL assignments, browser sinks and unscoped storage", () => {
+    for (const source of [
+        'fetch("/api/me")',
+        "const downloadHref = `/api/c/${id}/download`;",
+        "const src = `/a/${id}`;",
+        'new EventSource("/events")',
+        'new WebSocket("/ws")',
+        'location.assign("/login")',
+        'image.src = "/image.png"',
+        'const downloadHref = "/download"',
+        'html`<a href=${"/unknown"}>Open</a>`',
+        'globalThis.location.href = "/login"',
+        'html`<a href="/s/2">Open</a>`',
+        'localStorage.getItem("key")',
+        'window.sessionStorage.getItem("key")',
+        'globalThis["localStorage"].clear()',
+    ]) {
+        assert.ok(auditBrowserSource("fixture.js", source).length > 0, source);
+    }
+
+    assert.deepEqual(
+        auditBrowserSource(
+            "fixture.js",
+            `
+        import { appUrl, localStore as localStorage, sessionStore as sessionStorage } from "./base-path.js";
+        fetch(appUrl("/api/me"));
+        const href = appUrl(\`/a/\${id}\`);
+        localStorage.setItem("key", "value");
+        sessionStorage.getItem("key");
+    `,
+        ),
+        [],
+    );
+    assert.ok(
+        unmountedBrowserSource("web/ui.js", 'fetch("/api/")').length > 0,
+        "an exception does not exempt other uses in the same file",
+    );
+});
 
 const mounts = ["", "/julian.rath", "/team/jakob.auer"];
 const apps: PocketApp[] = [];
@@ -199,11 +247,12 @@ test("opaque codemode approval IDs keep encoded slashes at root and under mounte
             context,
         );
         const response = await call(app, `/api/approvals/${encodeURIComponent(id)}`, {
-            allow: true,
+            allow: false,
+            source: "app",
         });
 
         assert.equal(response.status, 200, app.basePath || "root");
-        assert.equal((await answered).allow, true);
+        assert.equal((await answered).allow, false);
         assert.equal(
             requestPath(app.url("/api/approvals/a%2F..%2Fb"), app.basePath, true),
             undefined,
@@ -323,6 +372,12 @@ test("root and mounted pages have prefix-aware assets, import maps, CSP hashes, 
         assert.equal(manifest.scope, app.url("/"));
         assert.equal(manifest.start_url, app.url("/"));
         assert.equal(manifest.share_target.action, app.url("/share"));
+        assert.equal(manifest.shortcuts[0].url, app.url("/?assistant=1"));
+        assert.ok(
+            manifest.shortcuts[0].icons.every((icon: { src: string }) =>
+                icon.src.startsWith(app.url("/")),
+            ),
+        );
         assert.ok(
             manifest.icons.every((icon: { src: string }) => icon.src.startsWith(app.url("/"))),
         );

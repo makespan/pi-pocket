@@ -101,7 +101,7 @@ before(async () => {
         save: () => {},
     });
     page = await browsers.open(1);
-    await page.setViewport({ width: 390, height: 844, scale: 1, mobile: true });
+    await page.setViewport({ width: 700, height: 844, scale: 1, mobile: false });
     await page.navigate(`${base}/login?token=${encodeURIComponent(app.config.ownerToken)}`);
     await page.navigate(`${base}/s/${session}`);
     await until(
@@ -168,3 +168,41 @@ test("a button on the left stays there, and its run gets the box too", real, asy
         "the left button's run with the box",
     );
 });
+
+test(
+    "on a phone, More keeps the box context and the end button stays beside Send",
+    real,
+    async () => {
+        await page.setViewport({ width: 390, height: 844, scale: 1, mobile: true });
+        await typeInBox("phone text");
+        await until(async () => (await placeOf("Take it")) === "end", "the phone end button");
+        await until(
+            async () =>
+                await inPage<boolean>(
+                    `return JSON.stringify(Boolean(document.querySelector('.composer-row button[title="More actions"]')))`,
+                ),
+            "the row folds after resize",
+        );
+        await click("More actions");
+        await until(
+            async () =>
+                await inPage<boolean>(
+                    `return JSON.stringify(Boolean(document.querySelector('[data-part="composer-more-sheet"] button[aria-label="Look"]')))`,
+                ),
+            "the folded left button",
+        );
+        await inPage(
+            `document.querySelector('[data-part="composer-more-sheet"] button[aria-label="Look"]').click(); return "null";`,
+        );
+        await until(
+            async () =>
+                (await inPage<string>(`return JSON.stringify(globalThis.looked)`)) === "phone text",
+            "the folded button gets the box",
+        );
+        await click("Take it");
+        await until(
+            async () => (await placeOf("Take it")) === "none",
+            "the phone button clears the draft",
+        );
+    },
+);

@@ -2,7 +2,7 @@ import { appUrl } from "../base-path.js";
 // Memory: the lessons Pi keeps, for this session's project, for everywhere, and for this session alone.
 import { useEffect, useState } from "preact/hooks";
 import { api, attempt, closeSheet, navigate, notify, openSheet, store } from "../store.js";
-import { html, Sheet, timeAgo } from "../ui.js";
+import { html, Loader, Sheet, timeAgo } from "../ui.js";
 
 /** Memory needs its extension, and a conversation to say which project: `id`, or the one open. */
 export const memoryAvailable = (id) =>
@@ -42,9 +42,9 @@ function fetchLessons(id, rev, key, pendingOnly) {
 
 /**
  * The lessons that apply in conversation `id` (the one open when absent), fetched when it shows and again whenever
- * they change on the server.
+ * they change on the server, together with load failure and retry state.
  */
-export function useMemory(conversationId, pendingOnly = false) {
+function useMemoryState(conversationId, pendingOnly = false) {
     const id = conversationId ?? store.state.conversationId;
     const { me } = store.state;
     const key = `${me?.id}:${me?.role}:${id}:${pendingOnly ? "pending" : "applying"}`;
@@ -55,8 +55,16 @@ export function useMemory(conversationId, pendingOnly = false) {
     useEffect(() => store.subscribe((state) => setRev(revision(state))), []);
     const on = memoryAvailable(id) && (!pendingOnly || me?.role === "owner");
     const [data, setData] = useState(last?.key === key ? last : null);
+    const [error, setError] = useState(null);
     // Asked again a few times when a fetch fails (a dropped connection, a restart), rather than loading for ever.
     const [retry, setRetry] = useState(0);
+    const [attemptId, setAttemptId] = useState(0);
+
+    const reload = () => {
+        setError(null);
+        setRetry(0);
+        setAttemptId((count) => count + 1);
+    };
 
     useEffect(() => {
         let live = true;
@@ -66,7 +74,8 @@ export function useMemory(conversationId, pendingOnly = false) {
             return undefined;
         }
 
-        fetchLessons(id, rev, key, pendingOnly).then(
+        setError(null);
+        fetchLessons(id, `${rev}:${attemptId}`, key, pendingOnly).then(
             (fetched) => {
                 if (live) {
                     // An older running server ignores the new query: never label its scoped view as an all-project queue.
@@ -78,11 +87,18 @@ export function useMemory(conversationId, pendingOnly = false) {
                                 : fetched,
                     };
                     setData(last);
+                    setError(null);
                 }
             },
-            () => {
-                if (live && retry < 3) {
+            (failure) => {
+                if (!live) {
+                    return;
+                }
+
+                if (failure?.status === undefined && retry < 3) {
                     timer = setTimeout(() => setRetry(retry + 1), 2000 * (retry + 1));
+                } else {
+                    setError(failure?.message || "Could not load memories.");
                 }
             },
         );
@@ -91,9 +107,21 @@ export function useMemory(conversationId, pendingOnly = false) {
             live = false;
             clearTimeout(timer);
         };
-    }, [key, rev, on, retry]);
+    }, [key, rev, on, retry, attemptId]);
 
-    return !on ? null : data?.key === key ? data.data : last?.key === key ? last.data : null;
+    return {
+        data: !on ? null : data?.key === key ? data.data : last?.key === key ? last.data : null,
+        error: !on ? null : error,
+        reload,
+    };
+}
+
+/**
+ * The lessons that apply in conversation `id` (the one open when absent), fetched when it shows and again whenever
+ * they change on the server.
+ */
+export function useMemory(conversationId, pendingOnly = false) {
+    return useMemoryState(conversationId, pendingOnly).data;
 }
 
 /** Fetch again after a write here, without waiting for the server's word. */
@@ -207,7 +235,7 @@ function Source({ lesson }) {
 /** Where a lesson applies, said where it waits: everywhere's reach every session and PiP. */
 const reach = (lesson) =>
     lesson.scope === "everywhere"
-        ? "everywhere: every session, and PiP"
+        ? "all sessions & PiP"
         : lesson.scope === "session"
           ? (lesson.projectName ?? "this session only")
           : (lesson.projectName ?? "this project");
@@ -253,10 +281,20 @@ function Lesson({ lesson, data, conversationId, pendingOnly = false }) {
     const withdrawing = !data.owner && lesson.proposal?.mine;
 
     if (draft !== null) {
-        return html`<div class="lesson">
+        return html`<div
+            class="lesson"
+            onKeyDown=${(event) => {
+                if (event.key === "Escape" && !event.isComposing && event.keyCode !== 229) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setDraft(null);
+                }
+            }}
+        >
             <textarea
                 rows="3"
                 autofocus
+                aria-label="Edit lesson"
                 maxlength=${data.limits.text}
                 value=${draft}
                 onInput=${(event) => setDraft(event.currentTarget.value)}
@@ -288,7 +326,7 @@ function Lesson({ lesson, data, conversationId, pendingOnly = false }) {
         ${
             (lesson.pending || lesson.proposal) &&
             !data.owner &&
-            html`<div class="muted small">Waits for the owner's approval; until then Pi goes on as before.</div>`
+            html`<div class="muted small">Waiting for owner approval.</div>`
         }
         <div class="lesson-foot">
             <${Source} lesson=${lesson} />
@@ -400,7 +438,7 @@ function ScopeSwitch({ scope, setScope, scopes, lessons, waiting }) {
  */
 export function MemorySheet({ draft: initial = "", conversationId, pendingOnly = false }) {
     const id = conversationId ?? store.state.conversationId;
-    const data = useMemory(id, pendingOnly);
+    const { data, error, reload } = useMemoryState(id, pendingOnly);
     const [text, setText] = useState(initial);
     const [scope, setScope] = useState("project");
     const [busy, setBusy] = useState(false);
@@ -415,7 +453,14 @@ export function MemorySheet({ draft: initial = "", conversationId, pendingOnly =
 
     if (!data) {
         return html`<${Sheet} title=${title} onClose=${closeSheet} wide=${true}>
-            <p class="muted">Loading…</p>
+            ${
+                error
+                    ? html`<div class="error-box small">
+                          ${error}
+                          <button type="button" class="link" onClick=${reload}>Retry</button>
+                      </div>`
+                    : html`<${Loader} label="Loading memories" />`
+            }
         <//>`;
     }
 
@@ -445,11 +490,14 @@ export function MemorySheet({ draft: initial = "", conversationId, pendingOnly =
     const sessionEmpty = project
         ? "Nothing yet. These last for the rest of this session."
         : "Nothing yet.";
-    const own = !scopes.some(([which]) => which === "session")
-        ? ""
-        : project
-          ? "This session's own go to it and its subagents alone, and to its forks."
-          : "PiP's own go to PiP alone, no session.";
+    const scopeNote =
+        chosen === "project"
+            ? "Applies to every session in this project, including worktrees."
+            : chosen === "session"
+              ? project
+                  ? "Applies to this session, its subagents, and its forks."
+                  : "Applies to PiP only."
+              : "Applies to all sessions and PiP.";
     const goesTo =
         chosen === "project"
             ? `For ${project.name}`
@@ -484,9 +532,7 @@ export function MemorySheet({ draft: initial = "", conversationId, pendingOnly =
             className="pending-memories"
         >
             <p class="muted small">
-                Memories waiting for your approval, across every project, everywhere, and each
-                session's own.
-                Approve only what you want Pi to keep; until then Pi goes on as before.
+                Pending memories across all projects and sessions. Unapproved memories are not used.
             </p>
             <${Group}
                 title=${`To approve · ${waiting.length}`}
@@ -500,9 +546,7 @@ export function MemorySheet({ draft: initial = "", conversationId, pendingOnly =
     }
 
     return html`<${Sheet} title=${title} onClose=${closeSheet} wide=${true}>
-        <p class="muted small">
-            Short lessons Pi keeps across sessions: how to build and test, gotchas, conventions, preferences. ${project ? html`Those for <b>${project.name}</b> go to every session in it, worktrees too; the rest go everywhere.` : "PiP keeps lessons for everywhere."} ${own} Pi proposes one only when asked, or when sure it will help in many later sessions, and the owner approves; yours count at once.
-        </p>
+        <p class="muted small">${scopeNote}</p>
         ${
             scopes.length > 1 &&
             html`<${ScopeSwitch}
@@ -518,6 +562,7 @@ export function MemorySheet({ draft: initial = "", conversationId, pendingOnly =
             html`<div class="lesson-add">
                 <textarea
                     rows="2"
+                    aria-label="Add a lesson"
                     placeholder="e.g. Run the tests with npm test; the browser tests need Chromium."
                     maxlength=${data.limits.text}
                     value=${text}
@@ -585,12 +630,52 @@ export function MemorySheet({ draft: initial = "", conversationId, pendingOnly =
     <//>`;
 }
 
+/** Whether a lesson still waits for a decision: new, with new text, or to be forgotten. */
+const waits = (lesson) => lesson?.pending === true || lesson?.proposal !== undefined;
+
+/**
+ * The lessons Pi saved, changed, or forgot in an activity group that is folded, those that still wait for a decision:
+ * their cards under the group's line, or, with Appearance's Lessons in folded activity on Badge, a badge on it. They go
+ * once decided, here or anywhere: they follow the lessons the server pushes, with no polling of their own.
+ */
+export function FoldedLessons({ lessonIds, conversationId, badge = false }) {
+    const id = conversationId ?? store.state.conversationId;
+    const data = useMemory(id);
+    // A lesson saved, then changed, in the same group shows once.
+    const waiting = [...new Set(lessonIds)].filter((lessonId) =>
+        waits(data?.lessons.find((each) => each.id === lessonId)),
+    );
+
+    if (waiting.length === 0) {
+        return null;
+    }
+
+    if (badge) {
+        const said = `${waiting.length} ${waiting.length === 1 ? "lesson waits" : "lessons wait"}`;
+
+        return html`<span class="activity-lessons-badge" data-part="activity-lessons-badge">
+            <span class="activity-lessons-dot" aria-hidden="true"></span>${said}
+        </span>`;
+    }
+
+    return html`<div class="activity-lessons" data-part="activity-lessons">
+        ${waiting.map(
+            (lessonId) => html`<${LessonCall}
+                key=${lessonId}
+                lessonId=${lessonId}
+                conversationId=${id}
+                folded=${true}
+            />`,
+        )}
+    </div>`;
+}
+
 /**
  * Under Pi's memory call: what became of the lesson it saved, changed, or forgot, in conversation `conversationId` (the
  * one open when absent). While it waits, the owner reads it and approves or discards it right here, without opening
  * the sheet.
  */
-export function LessonCall({ lessonId, conversationId }) {
+export function LessonCall({ lessonId, conversationId, folded = false }) {
     const id = conversationId ?? store.state.conversationId;
     const data = useMemory(id);
 
@@ -619,7 +704,7 @@ export function LessonCall({ lessonId, conversationId }) {
     }
 
     if (!lesson.pending && !lesson.proposal) {
-        return html`<div class="lesson-call muted small">In memory: Pi goes by it.</div>`;
+        return html`<div class="lesson-call muted small">In memory.</div>`;
     }
 
     const what = lesson.pending
@@ -632,7 +717,7 @@ export function LessonCall({ lessonId, conversationId }) {
     return html`<div class="lesson-call waiting">
         <div class="grow">
             <div>${what}, for ${reach(lesson)}, waits for ${data.owner ? "you" : "the owner"}:</div>
-            <div class="lesson-text">${text}</div>
+            <div class=${`lesson-text ${folded ? "clamped" : ""}`}>${text}</div>
         </div>
         ${
             data.owner &&

@@ -19,7 +19,7 @@ if (typeof host.ask !== "function") {
 
 ## Ask the person
 
-`host.ask` shows a card in the session, as an approval does: a title, some words, fields, and a button. Only the person Pi works for can send it, and the app notifies them. Anyone who can steer can decline it.
+`host.ask` shows a card in the session, as an approval does: a title, some words, fields, and a button. Only the original requester can send it, while they can still steer, and the app notifies them. Anyone who can steer can decline it. If a replay cannot establish the original requester, it gets a decline, not the current person's answers.
 
 ```typescript
 const answer = await host.ask(
@@ -48,6 +48,14 @@ if (!answer.answered) {
 - Since 0.27.0, a field can have `choices`: 2 to 4 answers that show as buttons, with `multiple` for one or more and `other` for an answer the person types. Its value is the label chosen (labels one per line with `multiple`). Pi's own `ask` tool uses them ([the reference](reference/host.md#askfield)).
 - **Do not keep the values** in `api.memo` or a document: a restart would find them there. A tool that asks is not safe to replay (the default), so a call that a restart cut off comes back as interrupted, and Pi asks again.
 - Tell Pi what happened, never the values: "Signed in as the person".
+
+## Observe an approval wait
+
+An orchestration or status extension can observe waits through [`host.pendingApprovals`](reference/host.md#pendingapprovals), since 0.30.0 (experimental). It provides a pending snapshot and `created` and `resolved` events. It cannot allow, deny, or answer a card. Only the usual human interface can do that.
+
+Give it a source session where Pi works for a known person. Core returns only approvals visible to that person and to everyone who can see the source. PiP waits are excluded. Tool arguments, free-text reasons, question contents, and answer values never leave this API; summaries are fixed text for the action.
+
+Subscribe before listing, reconcile by id, and list again after a restart or an access change. As durable runs resume after a restart, the guard reconstructs a pending wait with the same id and original creation time. Events are not a stored history. See [the reference](reference/host.md#pendingapprovals) for cancellation and replay.
 
 ## Hide a value
 

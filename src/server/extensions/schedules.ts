@@ -4,7 +4,7 @@
  * until it is on again.
  */
 import { StringEnum } from "@earendil-works/pi-ai";
-import { obj, opt, str } from "@earendil-works/pi-schema";
+import { bool, obj, opt, str } from "@earendil-works/pi-schema";
 import { defineExtension, defineTool, section } from "@earendil-works/pi-durable";
 import type { Schedule } from "../docs.ts";
 import type { ExtensionWeb, PocketHost } from "../host.ts";
@@ -21,7 +21,6 @@ export default function createSchedules(host: PocketHost, web: ExtensionWeb) {
         {
             name: "perSession",
             label: "Schedules per session",
-            description: "How many scheduled messages one session can have at once.",
             type: "number",
             default: defaults.perSession,
             min: 1,
@@ -30,7 +29,6 @@ export default function createSchedules(host: PocketHost, web: ExtensionWeb) {
         {
             name: "chars",
             label: "Longest message (characters)",
-            description: "The longest text a scheduled message can have.",
             type: "number",
             default: defaults.chars,
             min: 100,
@@ -39,8 +37,7 @@ export default function createSchedules(host: PocketHost, web: ExtensionWeb) {
         {
             name: "repeatMinutes",
             label: "Shortest repeat (minutes)",
-            description:
-                "The least time between two sendings of a repeat, such as every 10m. A short repeat can cost money: each sending is a model call.",
+            description: "Each repeat triggers a model call and counts toward spend.",
             type: "number",
             default: defaults.repeatMinutes,
             min: 1,
@@ -49,7 +46,6 @@ export default function createSchedules(host: PocketHost, web: ExtensionWeb) {
         {
             name: "aheadDays",
             label: "Furthest ahead (days)",
-            description: "How far ahead a message can be set with “in …”, such as in 30d.",
             type: "number",
             default: defaults.aheadDays,
             min: 1,
@@ -101,6 +97,12 @@ export default function createSchedules(host: PocketHost, web: ExtensionWeb) {
                     }),
                 ),
                 id: opt(str({ description: "cancel: the schedule's id, from add or list" })),
+                compact_before: opt(
+                    bool({
+                        description:
+                            "add: before each sending, summarize everything before its last message, so each run starts on the last run and what was said since. For a regular job whose state is kept in files",
+                    }),
+                ),
             },
             { open: true },
         ),
@@ -110,7 +112,7 @@ export default function createSchedules(host: PocketHost, web: ExtensionWeb) {
         execute: async (args, api) => {
             const reply = (text: string) => ({ output: [{ type: "text" as const, text }] });
             const line = (item: Schedule) =>
-                `${item.id}: ${item.paused !== undefined ? `paused by a person (only they or another person can resume it) · ${item.every === undefined ? "once" : describeRepeat(item.every)}` : item.every === undefined ? describeMoment(item.next, item.zone) : `${describeRepeat(item.every)}, next ${describeMoment(item.next, item.zone)}`}${(item.skipped ?? 0) > 0 ? `, skipped ${String(item.skipped)}× (last ${describeMoment(item.skippedAt ?? item.next, item.zone)}): its last message still waits in the queue` : ""} · ${item.text}`;
+                `${item.id}: ${item.paused !== undefined ? `paused by a person (only they or another person can resume it) · ${item.every === undefined ? "once" : describeRepeat(item.every)}` : item.every === undefined ? describeMoment(item.next, item.zone) : `${describeRepeat(item.every)}, next ${describeMoment(item.next, item.zone)}`}${item.compactBefore === true ? ", compacts first" : ""}${(item.skipped ?? 0) > 0 ? `, skipped ${String(item.skipped)}× (last ${describeMoment(item.skippedAt ?? item.next, item.zone)}): its last message still waits in the queue` : ""} · ${item.text}`;
 
             if (args.action === "list") {
                 const items = await host.schedules.list(api.conversationId);
@@ -143,6 +145,7 @@ export default function createSchedules(host: PocketHost, web: ExtensionWeb) {
                 text: args.message,
                 key,
                 ...(requestedBy === undefined ? {} : { requestedBy }),
+                ...(args.compact_before === true ? { compactBefore: true } : {}),
             };
             const make = () => host.schedules.add(api.conversationId, request);
             // PiP's own schedules count toward its hourly actions. A server started before PiP counted them has no
@@ -161,6 +164,31 @@ export default function createSchedules(host: PocketHost, web: ExtensionWeb) {
         name: SCHEDULES_EXTENSION,
         tasks: [host.schedules.task],
         tools: [schedule],
-        sections: [section("schedules", () => GUIDE)],
+        sections: [
+            section("schedules", async ({ agent, conversationId, shown }) => {
+                if (
+                    shown.schedules !== undefined ||
+                    agent.tools.some((tool) => tool.name === "schedule") ||
+                    agent.callable.some(
+                        (tool) =>
+                            tool.name === "schedule" && tool.callers?.includes("model") === false,
+                    )
+                ) {
+                    return GUIDE;
+                }
+
+                const relevant = (
+                    host.schedules as { relevant?: (id: typeof conversationId) => Promise<boolean> }
+                ).relevant;
+
+                if (typeof relevant === "function") {
+                    return (await relevant.call(host.schedules, conversationId))
+                        ? GUIDE
+                        : undefined;
+                }
+
+                return (await host.schedules.list(conversationId)).length > 0 ? GUIDE : undefined;
+            }),
+        ],
     });
 }

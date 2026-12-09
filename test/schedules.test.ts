@@ -411,25 +411,51 @@ test("the limits in force bound what a session can schedule", async () => {
         limits.chars = 100;
         limits.repeatMinutes = 1;
         limits.aheadDays = 2;
-        await app.schedules.add(id, { when: "every 1m", text: "often", zone: "UTC" });
-        await app.schedules.add(id, { when: "in 1d", text: "tomorrow", zone: "UTC" });
-        await assert.rejects(app.schedules.add(id, { when: "in 1h", text: "third" }), {
-            status: 409,
-            message: /2 scheduled messages at most/,
+        await app.schedules.add(id, {
+            requestedBy: owner(app).id,
+            when: "every 1m",
+            text: "often",
+            zone: "UTC",
         });
-        await assert.rejects(app.schedules.add(id, { when: "in 3d", text: "far" }), {
-            status: 400,
-            message: /up to 2 days ahead/,
+        await app.schedules.add(id, {
+            requestedBy: owner(app).id,
+            when: "in 1d",
+            text: "tomorrow",
+            zone: "UTC",
         });
-        await assert.rejects(app.schedules.add(id, { when: "in 1h", text: "x".repeat(101) }), {
-            status: 413,
-            message: /limited to 100 characters/,
-        });
+        await assert.rejects(
+            app.schedules.add(id, { requestedBy: owner(app).id, when: "in 1h", text: "third" }),
+            {
+                status: 409,
+                message: /2 scheduled messages at most/,
+            },
+        );
+        await assert.rejects(
+            app.schedules.add(id, { requestedBy: owner(app).id, when: "in 3d", text: "far" }),
+            {
+                status: 400,
+                message: /up to 2 days ahead/,
+            },
+        );
+        await assert.rejects(
+            app.schedules.add(id, {
+                requestedBy: owner(app).id,
+                when: "in 1h",
+                text: "x".repeat(101),
+            }),
+            {
+                status: 413,
+                message: /limited to 100 characters/,
+            },
+        );
         limits.repeatMinutes = 60;
-        await assert.rejects(app.schedules.add(id, { when: "every 30m", text: "often" }), {
-            status: 400,
-            message: /at most every 60 minutes/,
-        });
+        await assert.rejects(
+            app.schedules.add(id, { requestedBy: owner(app).id, when: "every 30m", text: "often" }),
+            {
+                status: 400,
+                message: /at most every 60 minutes/,
+            },
+        );
     } finally {
         Object.assign(limits, DEFAULT_SCHEDULE_LIMITS);
     }
@@ -715,4 +741,24 @@ test("a person pauses a schedule and resumes it: paused, nothing goes out; resum
         1,
         "once, with the edited text",
     );
+});
+
+test("a repeating schedule survives a spend limit by skipping its occurrence instead of being deleted", async () => {
+    const id = await newSession(app);
+
+    await app.commands.schedule(id, owner(app), { when: "every 10m repeat check", zone: "UTC" });
+    await app.spend.setSessionBudget(owner(app), id, 1);
+    await recordCost(app, id, 2);
+    await until(() => app.spend.sessionSpent(id) === 2, "the spend to be known");
+
+    await restartLater(11);
+    await until(
+        async () => (await items(id)).some((each) => (each.skipped ?? 0) >= 1),
+        "the repeating schedule skipped instead of deleted",
+    );
+    const kept = await items(id);
+
+    assert.equal(kept.length, 1);
+    assert.equal(kept[0]!.skipped, 1);
+    assert.ok(kept[0]!.next > app.now(), "next time moved forward");
 });

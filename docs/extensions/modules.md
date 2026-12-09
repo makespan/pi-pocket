@@ -5,7 +5,7 @@ A module is one file that Pi Pocket loads. This page tells what the file must be
 ## The file
 
 - **TypeScript that Node runs as it is.** Use only erasable syntax: no `enum`, no `namespace`, and no constructor parameter properties. A local import ends in `.ts`.
-- **Packages by name.** Import `@earendil-works/pi-durable`, `@earendil-works/pi-ai`, `@earendil-works/pi-mcp` (Pi's MCP client), and the other packages of Pi Pocket by name. The drop-in folder has a `node_modules` link to Pi Pocket's own packages, so a drop-in gets the same modules that the server runs.
+- **Packages by name.** Import `@earendil-works/pi-durable`, `@earendil-works/pi-ai`, `@earendil-works/pi-mcp` (Pi's MCP client), and the other packages of Pi Pocket by name. Pi Pocket resolves a package that a drop-in does not have of its own from its own packages, so a drop-in gets the same modules that the server runs. This needs no link: it also works where the system refuses links. A package in the drop-in's own `node_modules` folder comes first. Where links work, the drop-in folder also has a `node_modules` link to Pi Pocket's packages, for tools that read the folder.
 - **A name of its own.** The file name must be different from the name of each built-in module. For example, Pi Pocket does not load a drop-in named `browser.ts`. Give each extension and tool in it a name with a prefix of your own, for example `my-words` and `my_word_count`. Pi Pocket does not load a module that takes a name that Pi Pocket keeps (such as `pocket-…`, or a built-in tool's), or a name that another module has. See [Names](reference/names.md).
 - **A description.** Start the file with a `/** … */` comment. Its first sentence says what the module does. The Extensions sheet shows it.
 
@@ -13,11 +13,33 @@ Files that start with `_`, or end in `.test.ts`, are not modules. Use them for h
 
 ## Turning it on and off
 
-- A drop-in shows in Menu → Extensions when its file is there. It is off.
+Menu → Extensions opens **Installed**. Select a name to inspect it: the [desktop library](../../site/shots/extensions-desktop.webp) shows its details beside the list. On a phone, the [library](../../site/shots/extensions-phone-list.webp) and [inspector](../../site/shots/extensions-phone-detail.webp) share one screen. **Back to Installed** returns to the same place.
+
+- A drop-in appears in Installed when its file is there. It is off.
 - When the owner turns it on, Pi Pocket loads it.
 - When the owner turns it off, Pi Pocket removes all that it installed, its routes and browser module too.
 
 You cannot turn on a drop-in yourself. Ask the owner to turn it on in Menu → Extensions.
+
+## Extensions for PiP
+
+PiP, the owner's assistant, runs with a fixed set of Pi Pocket's own extensions. The extensions of other modules do not go to PiP's conversation. A module can send its extensions to PiP too:
+
+```typescript
+export const pip = true;
+```
+
+- The module's extensions go to every other session as before, and also to PiP's conversation. They come after PiP's own.
+- The owner's on and off apply as for each module. While the module is off, PiP does not have its extensions. When the owner turns it on, each PiP gets them a moment later, with no restart.
+- A new version without `pip = true` takes them out of PiP again.
+- PiP still goes without `bash`, `write`, and `edit`, and Lancet Guard checks the module's tool calls in PiP as it does elsewhere.
+- An extension with an `afterRun` hook cannot go to PiP: Pi Pocket does not load such a module. PiP's runs must end in the commit that settles their inputs.
+- `pip` must be `true` or `false`. Pi Pocket does not load a module with another value.
+- Once the module is loaded, the Extensions sheet says it in the module's technical details: "Its extensions run in PiP too."
+
+PiP works for one person, as that person. Give it only tools that suit an assistant: PiP hands hands-on work to sessions. A tool's result in PiP is left out of PiP's own summaries when its context is compacted, as all text from outside is.
+
+`pip` came in 0.33.0, and is experimental. An older Pi Pocket ignores it: the module loads, but PiP does not get its extensions.
 
 ## Loading it again
 

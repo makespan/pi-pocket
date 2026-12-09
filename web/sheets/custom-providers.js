@@ -56,6 +56,7 @@ function tierSummary(thinking) {
 function ThinkingLevels({ id, thinking, onChange }) {
     const used = new Set((thinking ?? []).map((tier) => tier.level));
     const next = nextLevel(thinking ?? []);
+    const tiersBad = !tiersReady(thinking);
     const set = (index, patch) =>
         onChange(order(thinking.map((tier, at) => (at === index ? { ...tier, ...patch } : tier))));
 
@@ -70,10 +71,7 @@ function ThinkingLevels({ id, thinking, onChange }) {
         </label>
         ${
             thinking !== null &&
-            html`<p class="muted small">
-                    Each level in the model menu, and the value it sends the endpoint as its
-                    reasoning effort.
-                </p>
+            html`<p class="muted small">Menu level → reasoning_effort value sent to endpoint.</p>
                 <div class="model-tiers">
                     ${thinking.map(
                         (tier, index) => html`<div class="model-tier" key=${tier.level}>
@@ -128,7 +126,13 @@ function ThinkingLevels({ id, thinking, onChange }) {
                     <button class="button small ghost" onClick=${() => onChange(DEFAULT_TIERS)}>
                         Defaults
                     </button>
-                </div>`
+                </div>
+                ${
+                    tiersBad &&
+                    html`<p class="warn small" role="alert">
+                        Each level except Off needs a value to send.
+                    </p>`
+                }`
         }
     </div>`;
 }
@@ -254,9 +258,7 @@ function ModelLimits({ id, limits, onChange }) {
             ${tokens("maxTokens", "Max output", "16384")}
         </div>
         <p class="muted small">
-            In tokens. Empty uses Pi's default (128k and 16k). The context meter and compaction go by
-            the context window. Each request asks for up to the max output, so keep it at or below
-            what the endpoint allows.
+            In tokens (empty = 128k / 16k default). Keep max output within what the endpoint allows.
         </p>
         <span class="label">Price in dollars per million tokens</span>
         <div class="model-limits-grid">
@@ -277,10 +279,7 @@ function ModelLimits({ id, limits, onChange }) {
                 </label>`,
             )}
         </div>
-        <p class="muted small">
-            Pi counts what each message costs, and spend limits use it. Empty: the model costs
-            nothing.
-        </p>
+        <p class="muted small">Used for message cost and spend limits. Empty = $0.</p>
         ${problem && html`<p class="warn small" role="alert">${problem}</p>`}
     </div>`;
 }
@@ -448,6 +447,18 @@ export function EndpointForm({ editing, onDone, onCancel }) {
     return html`<section
         class="auth-inline custom-endpoint-form"
         aria-label=${editing ? `Edit ${editing.name}` : "Add an OpenAI-compatible endpoint"}
+        onKeyDown=${(event) => {
+            if (
+                event.key === "Escape" &&
+                !event.isComposing &&
+                event.keyCode !== 229 &&
+                !event.defaultPrevented
+            ) {
+                event.preventDefault();
+                event.stopPropagation();
+                onCancel();
+            }
+        }}
     >
         <div class="auth-inline-head">
             <strong>${editing ? `Edit ${editing.name}` : "OpenAI-compatible endpoint"}</strong>
@@ -535,6 +546,7 @@ export function EndpointForm({ editing, onDone, onCancel }) {
                             const { images, thinking } = model;
                             const thinkingPanel = `thinking ${id}`;
                             const limitsPanel = `limits ${id}`;
+                            const tiersBad = !tiersReady(thinking);
                             const limitsBad = limitsProblem(model) !== "";
 
                             return html`<div
@@ -566,7 +578,7 @@ export function EndpointForm({ editing, onDone, onCancel }) {
                                                 Images
                                             </label>
                                             <button
-                                                class=${`button small model-thinking-button ${thinking === null ? "" : "on"}`}
+                                                class=${`button small model-thinking-button ${tiersBad ? "bad" : thinking === null ? "" : "on"}`}
                                                 aria-expanded=${open === thinkingPanel ? "true" : "false"}
                                                 onClick=${() => toggleOpen(thinkingPanel)}
                                             >
